@@ -285,8 +285,15 @@ class SignupJob:
         return False
 
     @staticmethod
-    def _clean_steps(steps: list[dict]) -> list[dict]:
-        """Remove redundant retries, duplicate fills on the same field, and trailing waits/scrolls."""
+    def _is_generic_submit_click(st: dict) -> bool:
+        if st.get("action") != "click":
+            return False
+        txt = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".strip().lower()
+        return txt in ("continue", "next", "submit", "confirm", "ok", "done", "save", "sign up", "create account", "verify")
+
+    @classmethod
+    def _clean_steps(cls, steps: list[dict]) -> list[dict]:
+        """Remove repeated retry loops, duplicate fills, and trailing waits/scrolls."""
         cleaned: list[dict] = []
         for raw_st in steps:
             st = {k: v for k, v in raw_st.items() if not k.startswith("_")}
@@ -299,6 +306,17 @@ class SignupJob:
                     continue
                 cleaned.append(st)
                 continue
+            # Collapse repeated retry cycles (e.g. Use a credit card -> Settings -> Use a credit card)
+            if st.get("locator") and not cls._is_generic_submit_click(st):
+                dup_idx = next(
+                    (idx for idx, prev in enumerate(cleaned)
+                     if prev.get("action") == a
+                     and prev.get("locator") == st["locator"]
+                     and prev.get("value", "") == st.get("value", "")),
+                    None,
+                )
+                if dup_idx is not None:
+                    cleaned = cleaned[:dup_idx]
             # If the same input locator was filled again before any page-changing click, keep the latest fill
             if a in ("fill", "type", "select") and st.get("locator"):
                 replaced = False
@@ -364,37 +382,76 @@ class SignupJob:
             self.history.append("(recipe) clicked Continue after deferred name fields -> ok")
         return True
 
+    async def _switch_variant(self, variants: list[list[dict]], cur_idx: int,
+                              step_pos: int, done_sigs: set[str]) -> tuple[int, int] | None:
+        """Look for another saved variant whose next step matches a visible element on the current page."""
+        for v_idx, v_steps in enumerate(variants):
+            if v_idx == cur_idx:
+                continue
+            # Scan from near the current progress point first, then earlier/later steps
+            search_start = max(0, min(step_pos, len(v_steps) - 1) - 1)
+            for k in range(search_start, len(v_steps)):
+                cand = v_steps[k]
+                if cand.get("action") not in ELEMENT_ACTIONS or not cand.get("locator"):
+                    continue
+                sig = f"{cand.get('action')}|{cand.get('locator')}|{cand.get('value', '')}"
+                if sig in done_sigs:
+                    continue
+                try:
+                    await br.resolve(self.page, cand["locator"], timeout=1200)
+                    return v_idx, k
+                except Exception:  # noqa: BLE001
+                    break   # only check the next unexecuted step of each variant
+        return None
+
     async def _replay(self, recipe: dict) -> bool:
-        steps = recipe.get("steps", [])
-        await self.progress(f"📚 Saved recipe found ({len(steps)} steps). Running it without AI.")
+        raw_variants = [v["steps"] for v in (recipe.get("variants") or []) if v.get("steps")]
+        if not raw_variants and recipe.get("steps"):
+            raw_variants = [recipe["steps"]]
+        if not raw_variants:
+            return False
+        # Try most recently successful variant first, with all older working variants ready as fallbacks
+        variants = list(reversed(raw_variants))
+        cur_idx = 0
+        steps = variants[cur_idx]
+        step_pos = 0
+        await self.progress(
+            f"📚 Saved recipe found ({len(variants)} flow{'s' if len(variants) != 1 else ''}, "
+            f"{len(steps)} steps). Running without AI."
+        )
         misses, skip_click = 0, False
         deferred_names: list[dict] = []
         only_skipped_names = False
         skip_card_section = False
-        for i, st in enumerate(steps, 1):
+        done_sigs: set[str] = set()
+
+        while step_pos < len(steps):
+            st = steps[step_pos]
+            i = step_pos + 1
             a = st["action"]
             skip_this = skip_click and a == "click"
             skip_click = False          # only the step right after the code can be skipped
             is_opt_name = self._is_optional_name_step(st)
             is_opt_card = self._is_optional_card_step(st)
+
             if skip_card_section:
                 if is_opt_card:
-                    self.steps.append(st)
                     self.history.append(f"(recipe) skipped optional card step '{st.get('desc', '')}'")
+                    step_pos += 1
                     continue
                 if a == "click":
-                    # Skip the Continue click belonging to the absent card verification page.
-                    self.steps.append(st)
                     self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent card page")
                     skip_card_section = False
+                    step_pos += 1
                     continue
                 skip_card_section = False
+
             if a == "click" and only_skipped_names:
-                # The entire page was name-only fields that did not appear; skip its submit click too.
-                self.steps.append(st)
                 self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent name page")
                 only_skipped_names = False
+                step_pos += 1
                 continue
+
             try:
                 if a == "ask_user":
                     if pf.norm_key(st["key"]) not in self.data:
@@ -402,13 +459,15 @@ class SignupJob:
                 elif a in ELEMENT_ACTIONS:
                     if skip_this:
                         self.history.append("(recipe) skipped Continue: the site advanced after the code")
+                        step_pos += 1
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
-                    timeout = 2500 if (is_opt_name or is_opt_card) else 10000
+                    timeout = 2500 if (is_opt_name or is_opt_card or len(variants) > 1) else 10000
                     loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     before = await br.page_signature(self.page)
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
                     only_skipped_names = False
+                    done_sigs.add(f"{a}|{st.get('locator')}|{st.get('value', '')}")
                     if "{{code}}" in str(st.get("value", "")).replace(" ", ""):
                         skip_click = await self._auto_advanced(before)
                         if skip_click and await self._page_is_waitlist():
@@ -427,24 +486,39 @@ class SignupJob:
                 self.steps.append(st)
                 self.history.append(f"(recipe) {a} {st.get('desc', '')} -> ok")
                 misses = 0
+                step_pos += 1
             except (asyncio.CancelledError, _WaitlistStop):
                 raise
             except Exception as e:  # noqa: BLE001
+                # 1. Try switching to another saved working variant that matches this page!
+                if len(variants) > 1:
+                    alt = await self._switch_variant(variants, cur_idx, step_pos, done_sigs)
+                    if alt is not None:
+                        cur_idx, step_pos = alt
+                        steps = variants[cur_idx]
+                        deferred_names.clear()
+                        only_skipped_names = False
+                        skip_card_section = False
+                        await self.progress(f"🔀 Switched to saved flow {cur_idx + 1} (step {step_pos + 1}/{len(steps)})")
+                        self.history.append(f"(recipe) switched to saved variant {cur_idx + 1} at step {step_pos + 1}")
+                        continue
+                # 2. Optional name / card fallbacks
                 if is_opt_name:
                     deferred_names.append(st)
                     only_skipped_names = True
-                    self.steps.append(st)   # preserve in recipe for runs where name IS shown
                     self.history.append(f"(recipe) skipped absent name field '{st.get('desc', '')}'")
+                    step_pos += 1
                     continue
                 if is_opt_card:
                     skip_card_section = True
-                    self.steps.append(st)   # preserve in recipe for runs where Confirm your age DOES appear
                     self.history.append(f"(recipe) skipped absent card step '{st.get('desc', '')}'")
+                    step_pos += 1
                     continue
-                # A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once.
+                # 3. A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once.
                 if a == "click" and misses == 0 and i < len(steps):
                     misses += 1
                     self.history.append(f"(recipe) skipped missing click '{st.get('desc', '')}'")
+                    step_pos += 1
                     continue
                 await self.progress(f"⚠️ Recipe step {i} did not match. Continuing with AI.")
                 self.history.append(f"(recipe step {i} failed: {str(e)[:120]}; continue with AI)")
@@ -597,12 +671,7 @@ class SignupJob:
         saved = False
         clean = self._clean_steps(self.steps)
         if ok and self.use_recipes and clean:
-            store.save_recipe(domain_of(self.url), {
-                "domain": domain_of(self.url),
-                "start_url": self.url,
-                "saved_at": time.strftime("%Y-%m-%d %H:%M"),
-                "steps": clean,
-            })
+            store.add_recipe_variant(domain_of(self.url), self.url, clean)
             saved = True
         return Result(ok, message, shot, saved, steps_taken=len(self.history),
                       data_keys=sorted(self.data.keys()))

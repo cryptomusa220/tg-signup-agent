@@ -181,9 +181,30 @@ def soonest_available_proxy(data: dict | None = None) -> tuple[int, int] | None:
 
 # ---------------------------------------------------------------- recipes
 
+MAX_RECIPE_VARIANTS = 8
+
+
 def _domain_file(domain: str) -> Path:
     safe = re.sub(r"[^a-zA-Z0-9.\-]", "_", domain.lower())
     return RECIPES_DIR / f"{safe}.json"
+
+
+def _steps_signature(steps: list[dict]) -> str:
+    sig = [
+        (st.get("action"), st.get("locator"), st.get("value", ""), st.get("key", ""))
+        for st in (steps or [])
+    ]
+    return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+
+
+def _extract_variants(r: dict | None) -> list[dict]:
+    if not isinstance(r, dict):
+        return []
+    if isinstance(r.get("variants"), list):
+        return [v for v in r["variants"] if isinstance(v, dict) and v.get("steps")]
+    if isinstance(r.get("steps"), list) and r["steps"]:
+        return [{"saved_at": r.get("saved_at", ""), "steps": r["steps"]}]
+    return []
 
 
 def load_recipe(domain: str):
@@ -192,9 +213,15 @@ def load_recipe(domain: str):
     if not f.exists():
         return None
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
+        r = json.loads(f.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return None
+    variants = _extract_variants(r)
+    if not variants:
+        return None
+    r["variants"] = variants
+    r["steps"] = variants[-1]["steps"]
+    return r
 
 
 def save_recipe(domain: str, recipe: dict) -> None:
@@ -204,13 +231,50 @@ def save_recipe(domain: str, recipe: dict) -> None:
     )
 
 
+def add_recipe_variant(domain: str, start_url: str, steps: list[dict]) -> tuple[int, bool]:
+    """Save a successful step sequence without erasing other working variants for this site."""
+    _ensure_dirs()
+    if not steps:
+        return 0, False
+    existing = load_recipe(domain) or {"domain": domain}
+    variants = _extract_variants(existing)
+    sig = _steps_signature(steps)
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+
+    is_new = True
+    kept = []
+    for v in variants:
+        if _steps_signature(v.get("steps", [])) == sig:
+            is_new = False
+            continue
+        kept.append(v)
+    kept.append({"saved_at": now_str, "steps": steps})
+    kept = kept[-MAX_RECIPE_VARIANTS:]
+
+    record = {
+        "domain": domain,
+        "start_url": start_url or existing.get("start_url", ""),
+        "saved_at": now_str,
+        "variants": kept,
+        "steps": kept[-1]["steps"],
+    }
+    save_recipe(domain, record)
+    return len(kept), is_new
+
+
 def list_recipes():
     _ensure_dirs()
     out = []
     for f in sorted(RECIPES_DIR.glob("*.json")):
         try:
             r = json.loads(f.read_text(encoding="utf-8"))
-            out.append((r.get("domain", f.stem), len(r.get("steps", []))))
+            vs = _extract_variants(r)
+            if not vs:
+                continue
+            counts = [len(v["steps"]) for v in vs]
+            step_txt = f"{min(counts)}–{max(counts)} steps" if min(counts) != max(counts) else f"{counts[0]} steps"
+            flow_txt = f"{len(vs)} flow" + ("s" if len(vs) != 1 else "")
+            out.append((r.get("domain", f.stem), f"{flow_txt}, {step_txt}"))
         except json.JSONDecodeError:
             continue
     return out
