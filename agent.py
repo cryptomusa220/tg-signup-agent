@@ -21,6 +21,7 @@ from gemini import image_part, text_part
 
 AskFn = Callable[[str, bool], Awaitable[str]]          # (question, is_secret) -> answer
 ProgressFn = Callable[[str], Awaitable[None]]
+PhotoFn = Callable[[bytes, str], Awaitable[None]]
 ThinkFn = Callable[[str, list], Awaitable[dict]]       # (system, parts) -> json
 
 ELEMENT_ACTIONS = {"click", "fill", "type", "select", "check"}
@@ -50,6 +51,13 @@ CARD_ERROR_RE = re.compile(
 
 class _WaitlistStop(Exception):
     """Internal signal to immediately cancel a sign up when a waitlist page appears."""
+
+
+MAX_CARD_ATTEMPTS_PER_RUN = 3
+TOO_MANY_ATTEMPTS_RE = re.compile(
+    r"(too\s+many\s+(attempts|tries|requests)|try\s+again\s+later|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded))",
+    re.I,
+)
 
 
 class _CardExhausted(Exception):
@@ -185,7 +193,7 @@ class SignupJob:
                  url: str, email: str, data: dict | None = None, notes: str = "",
                  hint_image: bytes | None = None, proxy: dict | None = None,
                  headless: bool = True, use_recipes: bool = True, max_steps: int = 40,
-                 timezone_id: str | None = None):
+                 timezone_id: str | None = None, notify_photo: PhotoFn | None = None):
         self.pw, self.think, self.ask, self.progress = pw, think, ask, progress
         self.url, self.notes, self.hint = url, notes, hint_image
         self.proxy, self.headless, self.timezone_id = proxy, headless, timezone_id
@@ -198,6 +206,7 @@ class SignupJob:
         self.steps: list[dict] = []
         self.page = None
         self._tried_card_keys: set[str] = set()
+        self.notify_photo = notify_photo
 
     # ------------------------------------------------------------ data
 
@@ -356,17 +365,66 @@ class SignupJob:
                 continue
         raise RuntimeError("Could not find the Confirm button on the credit card page")
 
+    async def _send_card_shot(self, caption: str) -> None:
+        if not self.notify_photo:
+            return
+        shot = await self._shot()
+        if shot:
+            try:
+                await self.notify_photo(shot, caption)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _page_too_many_attempts(self) -> bool:
+        try:
+            body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
+            return bool(TOO_MANY_ATTEMPTS_RE.search(body or ""))
+        except Exception:  # noqa: BLE001
+            return False
+
     async def _try_backup_cards(self, card_steps: list[dict], confirm_locator: dict | None) -> bool:
-        """Put failed card on 10-day cooldown (keeping it saved) and immediately try backup cards."""
+        """Send instant screenshot on each card failure, cap at 3 cards/run, and 10-day cooldown failed cards."""
+        attempt = 0
         while True:
+            attempt += 1
             cur = self._current_card_dict()
             cur_k = store.card_key(cur)
             cur_mask = pf.mask_card(cur.get("card_number", "")) or "current card"
             if cur_k:
                 self._tried_card_keys.add(cur_k)
-            nxt = store.next_backup_card(
-                cur, store.CARD_COOLDOWN_SECONDS, exclude_keys=self._tried_card_keys
+
+            # Check if the site hit a "too many attempts" account limit before burning more cards
+            if await self._page_too_many_attempts():
+                await self._send_card_shot(
+                    f"⛔ Card #{attempt} ({cur_mask}): Too many attempts on this account — stopping to protect remaining cards."
+                )
+                await self.progress(
+                    f"⛔ Too many card attempts on this account ({cur_mask}) — stopped to protect remaining cards."
+                )
+                raise _CardExhausted("Stopped: too many card attempts on this account.")
+
+            # Put this failed card on 10-day cooldown (keeping it saved in pool)
+            store.set_card_cooldown(cur, store.CARD_COOLDOWN_SECONDS)
+
+            # Send instant screenshot for each of the first 3 failed cards so user sees the exact reason
+            if attempt >= MAX_CARD_ATTEMPTS_PER_RUN:
+                await self._send_card_shot(
+                    f"💳 Card #{attempt}/{MAX_CARD_ATTEMPTS_PER_RUN} ({cur_mask}) failed → 10-day cooldown. "
+                    f"Stopped to protect remaining backup cards."
+                )
+                await self.progress(
+                    f"⛔ Card #{attempt} ({cur_mask}) failed (10-day cooldown). "
+                    f"Reached max {MAX_CARD_ATTEMPTS_PER_RUN} card attempts for this account — stopping."
+                )
+                raise _CardExhausted(
+                    f"Stopped after {MAX_CARD_ATTEMPTS_PER_RUN} failed cards on this account (remaining backup cards kept safe)."
+                )
+
+            await self._send_card_shot(
+                f"💳 Card #{attempt}/{MAX_CARD_ATTEMPTS_PER_RUN} ({cur_mask}) failed → 10-day cooldown. Trying next backup card…"
             )
+
+            nxt = store.get_available_card(exclude_keys=self._tried_card_keys)
             if not nxt:
                 await self.progress(
                     f"⛔ Card {cur_mask} failed (placed on 10-day cooldown). No backup cards available."
@@ -374,9 +432,10 @@ class SignupJob:
                 raise _CardExhausted(
                     f"Stopped: card {cur_mask} failed (10-day cooldown) and no backup cards are available."
                 )
+            store.set("last_card", nxt)
             nxt_mask = pf.mask_card(nxt.get("card_number", "")) or "backup card"
             await self.progress(
-                f"💳 Card {cur_mask} failed → 10-day cooldown. Switching to backup card {nxt_mask}…"
+                f"💳 Card #{attempt} ({cur_mask}) failed → 10-day cooldown. Switching to backup card {nxt_mask}…"
             )
             self._apply_card(nxt)
             self.history.append(f"(card failover) {cur_mask} -> 10d cooldown; trying backup {nxt_mask}")

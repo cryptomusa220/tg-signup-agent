@@ -32,7 +32,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "2.3"
+VERSION = "2.4"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -1198,6 +1198,8 @@ async def show_cards_menu(update, context, edit=True):
             rows.append(row)
     else:
         lines.append("\nNo cards saved yet. Tap <b>Add Card(s)</b> to add your primary and backup cards.")
+    if cd_cnt > 0:
+        rows.append([B(f"🔓 Reset All Cooldowns ({cd_cnt})", callback_data="card:clearall")])
     rows.append([B("➕ Add Card(s)", callback_data="card:add")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit=edit)
@@ -1473,12 +1475,19 @@ async def run_job(app: Application, job: dict, su: dict):
         else:
             await progress("🏠 Using direct connection (no proxy selected)")
         s = store.load()
+        async def send_card_photo(photo_bytes: bytes, caption: str):
+            try:
+                await bot.send_photo(chat_id, photo_bytes, caption=caption[:1024])
+            except Exception:  # noqa: BLE001
+                pass
+
         agent = SignupJob(
             app.bot_data["pw"], make_think(progress), ask, progress,
             url=su["url"], email=su["email"], data=su["data"], notes=" / ".join(su["notes"]),
             hint_image=su["hint"], proxy=proxy, headless=HEADLESS,
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
             timezone_id=(info or {}).get("timezone") if proxy else None,
+            notify_photo=send_card_photo,
         )
         result = await agent.run()
         proxy_note = ""
@@ -1606,6 +1615,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cards = store.list_cards()
         if 0 <= idx < len(cards):
             store.clear_card_cooldown(cards[idx])
+        await show_cards_menu(update, context, edit=True)
+    elif data == "card:clearall":
+        store.clear_all_card_cooldowns()
         await show_cards_menu(update, context, edit=True)
     elif data.startswith("card:del:"):
         idx = int(data.split(":")[2])

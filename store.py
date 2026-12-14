@@ -508,6 +508,17 @@ def clear_card_cooldown(card_or_num) -> None:
         save(data)
 
 
+def clear_all_card_cooldowns() -> int:
+    """Clear cooldowns from all saved cards. Returns how many were cleared."""
+    data = load()
+    cds = data.get("card_cooldowns") or {}
+    count = len(cds)
+    if count:
+        data["card_cooldowns"] = {}
+        save(data)
+    return count
+
+
 def get_available_card(exclude_keys=None, data: dict | None = None) -> dict | None:
     """Return the first saved card not on cooldown (preferring last_card if it is ready)."""
     data = load() if data is None else data
