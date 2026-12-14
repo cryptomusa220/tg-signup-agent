@@ -34,6 +34,11 @@ OPTIONAL_CARD_KEYS = {
     "card_exp_month", "card_exp_month_plain", "card_exp_year", "card_exp_year_full",
     "card_cvv", "zip_code",
 }
+WAITLIST_RE = re.compile(r"\bwait\s*list\b", re.I)
+
+
+class _WaitlistStop(Exception):
+    """Internal signal to immediately cancel a sign up when a waitlist page appears."""
 
 ACTION_LABEL = {
     "click": "Clicking",
@@ -117,6 +122,8 @@ SITE RULES
   name on a separate page later (or not at all). Fill only the fields visible on the current page
   and click Continue; never fail just because a name field is absent.
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
+- Waitlist: if the page mentions "waitlist" or "wait list" (e.g. you are on the waitlist / joined waitlist),
+  immediately return fail with reason "Stopped: waitlist page shown." Do NOT continue.
 - CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
 - Email already registered: fail and say so.
 - Referral / invite code redemption: IF referral_code is present in KNOWN DATA, do NOT return done on
@@ -238,6 +245,25 @@ class SignupJob:
             self.page = p
         page.context.on("page", on_page)
 
+    # ------------------------------------------------------------ waitlist detection
+
+    @staticmethod
+    def _is_waitlist_text(*texts: str) -> bool:
+        return any(WAITLIST_RE.search(str(t or "")) for t in texts)
+
+    async def _page_is_waitlist(self) -> bool:
+        try:
+            url = getattr(self.page, "url", "") or ""
+            if self._is_waitlist_text(url):
+                return True
+            if hasattr(self.page, "inner_text"):
+                body = await self.page.inner_text("body", timeout=1500)
+                if self._is_waitlist_text(body):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     # ------------------------------------------------------------ recipe replay
 
     @staticmethod
@@ -308,7 +334,7 @@ class SignupJob:
                 loc = first_loc if idx == 0 else await br.resolve(self.page, dst["locator"], timeout=2000)
                 await br.do_action(self.page, dst["action"], loc, await self._value(dst.get("value", "")))
                 self.history.append(f"(recipe) deferred {dst['action']} {dst.get('desc', '')} -> ok")
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, _WaitlistStop):
                 raise
             except Exception:  # noqa: BLE001
                 continue
@@ -385,16 +411,23 @@ class SignupJob:
                     only_skipped_names = False
                     if "{{code}}" in str(st.get("value", "")).replace(" ", ""):
                         skip_click = await self._auto_advanced(before)
-                    if a == "click" and deferred_names:
-                        if await self._try_deferred_names(deferred_names, st.get("locator")):
-                            deferred_names.clear()
+                        if skip_click and await self._page_is_waitlist():
+                            raise _WaitlistStop()
+                    if a == "click":
+                        if await self._page_is_waitlist():
+                            raise _WaitlistStop()
+                        if deferred_names:
+                            if await self._try_deferred_names(deferred_names, st.get("locator")):
+                                deferred_names.clear()
+                                if await self._page_is_waitlist():
+                                    raise _WaitlistStop()
                 else:
                     await br.do_action(self.page, a, None, await self._value(st.get("value", "")),
                                        st.get("seconds", 0))
                 self.steps.append(st)
                 self.history.append(f"(recipe) {a} {st.get('desc', '')} -> ok")
                 misses = 0
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, _WaitlistStop):
                 raise
             except Exception as e:  # noqa: BLE001
                 if is_opt_name:
@@ -447,6 +480,9 @@ class SignupJob:
         failed_turns = 0
         for step in range(1, self.max_steps + 1):
             snap = await br.snapshot(self.page)
+            if self._is_waitlist_text(snap.get("text", ""), snap.get("title", ""), snap.get("url", "")):
+                await self.progress("⛔ Waitlist detected — stopping immediately.")
+                return await self._finish(False, "Stopped: waitlist page shown.")
             shot = await self._shot()
             parts = [text_part(self._prompt(snap, step))]
             if shot:
@@ -585,7 +621,13 @@ class SignupJob:
             recipe = store.load_recipe(domain_of(self.url)) if self.use_recipes else None
             if recipe:
                 used_recipe = True
-                await self._replay(recipe)
+                try:
+                    await self._replay(recipe)
+                except _WaitlistStop:
+                    await self.progress("⛔ Waitlist detected — stopping immediately.")
+                    res = await self._finish(False, "Stopped: waitlist page shown.")
+                    res.used_recipe = True
+                    return res
                 # the AI loop then confirms the account exists, or finishes what is left
             result = await self._ai_loop()
             result.used_recipe = used_recipe

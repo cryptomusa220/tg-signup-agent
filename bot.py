@@ -32,7 +32,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "1.8"
+VERSION = "1.9"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -98,8 +98,10 @@ def esc(s) -> str:
 # ---------------------------------------------------------------- keyboards
 
 def kb_main():
+    auto_d = store.get("auto_saved_details")
     return M([
         [B("🚀 New Sign Up", callback_data="su:new")],
+        [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("🌐 Proxy / IP", callback_data="proxy:menu"), B("📚 Recipes", callback_data="rec:menu")],
         [B("📁 Saved Accounts", callback_data="acc:menu"), B("📝 Site Guides", callback_data="guide:menu")],
@@ -238,6 +240,7 @@ def status_text() -> str:
         f"🌐 Proxy: {esc(br.mask_proxy(proxy)) if proxy else 'Off (direct connection)'}\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
+        f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
         f"🏷 Version: {VERSION}"
     )
 
@@ -1046,9 +1049,21 @@ async def start_signup_flow(update, context, url: str | None = None):
         return
     context.user_data["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
     if url:
+        store.set("last_url", url)
         context.user_data["su"]["url"] = url
         context.user_data["await"] = "su_email"
         await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
+    elif s.get("auto_saved_details") and (s.get("last_url") or "").strip():
+        last_url = s["last_url"].strip()
+        context.user_data["su"]["url"] = last_url
+        context.user_data["await"] = "su_email"
+        await reply(
+            update,
+            f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
+            "📧 Send the email address to start immediately (saved name, DOB, card &amp; referral will be used automatically).",
+            M([[B("🔗 Change Site Link", callback_data="su:change_url")]]),
+            kind="prompt",
+        )
     else:
         context.user_data["await"] = "su_url"
         await reply(update, "🔗 Send the link of the site to sign up on.\n"
@@ -1371,6 +1386,14 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "menu":
         ud["await"] = None
         await reply(update, main_text(), kb_main(), edit=True)
+    elif data == "auto_details:toggle":
+        store.set("auto_saved_details", not store.get("auto_saved_details"))
+        await reply(update, main_text(), kb_main(), edit=True)
+    elif data == "su:change_url":
+        if "su" not in ud:
+            ud["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
+        ud["await"] = "su_url"
+        await reply(update, "🔗 Send the new site link to sign up on.", kind="prompt")
     elif data == "status":
         await reply(update, status_text(), kb_back(), edit=True)
     elif data == "help":
@@ -1573,6 +1596,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, "❌ That does not look like a valid link. Please send it again, or /cancel",
                         kind="prompt")
             return
+        store.set("last_url", url)
         ud["su"]["url"] = url
         ud["await"] = "su_email"
         await reply(update, "📧 Send the email address to sign up with.", kind="prompt")
@@ -1583,7 +1607,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         kind="prompt")
             return
         ud["su"]["email"] = email
-        await ask_profile(update, context)
+        s_now = store.load()
+        if s_now.get("auto_saved_details"):
+            d = ud["su"]["data"]
+            d.update(s_now.get("last_profile") or {})
+            d.update(s_now.get("last_card") or {})
+            last_ref = (s_now.get("last_referral") or "").strip()
+            if last_ref:
+                d["referral_code"] = last_ref
+            pf.derive(d)
+            await launch_job(update, context)
+        else:
+            await ask_profile(update, context)
     elif waiting == "su_profile":
         await handle_profile_text(update, context, text)
     elif waiting == "su_card":
