@@ -29,7 +29,8 @@ DEFAULTS = {
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
-    "proxy_cooldowns": {},  # proxy string -> unix timestamp when 2-hour cooldown ends
+    "proxy_cooldowns": {},  # proxy string -> unix timestamp when cooldown ends
+    "proxy_fail_counts": {},  # proxy string -> consecutive failed check rounds
 }
 
 _lock = threading.Lock()
@@ -119,6 +120,30 @@ def clear_proxy_cooldown(raw: str) -> None:
     if raw in cooldowns:
         cooldowns.pop(raw, None)
         data["proxy_cooldowns"] = cooldowns
+        save(data)
+
+
+def record_proxy_fail(raw: str) -> int:
+    """Increment consecutive failure count for a proxy and return the new count."""
+    if not raw:
+        return 0
+    data = load()
+    counts = dict(data.get("proxy_fail_counts") or {})
+    counts[raw] = int(counts.get(raw, 0)) + 1
+    data["proxy_fail_counts"] = counts
+    save(data)
+    return counts[raw]
+
+
+def reset_proxy_fail(raw: str) -> None:
+    """Clear consecutive failure count when a proxy succeeds."""
+    if not raw:
+        return
+    data = load()
+    counts = dict(data.get("proxy_fail_counts") or {})
+    if raw in counts:
+        counts.pop(raw, None)
+        data["proxy_fail_counts"] = counts
         save(data)
 
 
@@ -280,6 +305,8 @@ def remove_proxies(raws) -> int:
     data["dead_proxies"] = [p for p in (data.get("dead_proxies") or []) if p not in gone]
     data["proxy_cooldowns"] = {k: v for k, v in (data.get("proxy_cooldowns") or {}).items()
                                if k in data["proxies"]}
+    data["proxy_fail_counts"] = {k: v for k, v in (data.get("proxy_fail_counts") or {}).items()
+                                 if k in data["proxies"]}
     if active in data["proxies"]:
         data["active_proxy"] = data["proxies"].index(active)
     elif data["proxies"] and active is not None:
