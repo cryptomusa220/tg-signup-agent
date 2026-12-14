@@ -32,7 +32,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "1.5"
+VERSION = "1.6"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(2 * 3600)) or 2 * 3600)
 MAX_STEPS = int(os.getenv("MAX_STEPS", "40") or 40)
@@ -358,7 +358,7 @@ async def cmd_proxy_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if cmd == "useproxy":
         store.clear_proxy_cooldown(raw)
         store.set("active_proxy", i)
-        await reply(update, f"✅ Proxy {i + 1} is now active (cooldown cleared).", kind="temp")
+        await reply(update, f"✅ Proxy {i + 1} is now active.", kind="temp")
     elif cmd == "testproxy":
         await proxy_test(update, context, i)
     else:
@@ -534,54 +534,34 @@ async def test_models(update, context):
 MAX_PROXY_BUTTONS = 12
 
 
-def fmt_cooldown(seconds: int) -> str:
-    """Human-readable remaining cooldown, e.g. '1h 45m' or '12m'."""
-    seconds = max(0, int(seconds))
-    hours, rem = divmod(seconds, 3600)
-    mins = (rem + 59) // 60
-    if mins == 60:
-        hours += 1
-        mins = 0
-    if hours and mins:
-        return f"{hours}h {mins}m"
-    if hours:
-        return f"{hours}h"
-    return f"{max(1, mins)}m" if seconds else "0m"
+def is_us_info(info) -> bool:
+    """Return True only when the IP lookup confirms United States."""
+    if not isinstance(info, dict):
+        return False
+    country = str(info.get("country") or "").strip().lower()
+    return country in ("us", "usa", "united states", "united states of america")
 
 
 async def show_proxy_menu(update, context, edit=False):
     s = store.load()
     proxies, active = s["proxies"], s["active_proxy"]
-    now = time.time()
-    lines = ["🌐 <b>Proxy / IP</b>", ""]
+    lines = [f"🌐 <b>Proxy / IP</b> (v{VERSION})", ""]
     lines.append("Current connection: " + (f"Proxy {active + 1}" if active is not None and active < len(proxies)
                                             else "🏠 Direct (no proxy)"))
-    lines.append(f"Auto switch: {'✅ On (always uses a working proxy)' if s.get('auto_switch') else '⛔ Off'}")
+    lines.append(f"Saved proxies: {len(proxies)} (US only, single-use)")
+    lines.append(f"Auto switch: {'✅ On (always uses a working US proxy)' if s.get('auto_switch') else '⛔ Off'}")
     if s.get("last_proxy_check"):
         lines.append(f"Last health check: {esc(s['last_proxy_check'])}")
     lines.append("")
     if proxies:
-        for i, p in enumerate(proxies):
-            rem = store.proxy_cooldown_remaining(p, s, now)
-            if rem > 0:
-                mark = "⏳"
-                cd_note = f" (cooldown {fmt_cooldown(rem)})"
-            else:
-                mark = "✅" if i == active else "▫️"
-                cd_note = ""
-            line = f"{mark} {i + 1}. <code>{esc(br.mask_proxy(p))}</code>{cd_note}"
-            if sum(len(x) for x in lines) + len(line) > 3300:
-                lines.append(f"… and {len(proxies) - i} more")
-                break
-            lines.append(line)
-        lines.append("")
-        lines.append("✅ = active, ⏳ = 2h cooldown. Dead proxies are deleted automatically (every hour and before each sign up).")
+        lines.append("✅ = active, 🔴 = inactive. Every used IP is removed automatically after 1 run.")
     else:
         lines.append("No proxies saved.")
     rows = []
     if len(proxies) <= MAX_PROXY_BUTTONS:
         for i in range(len(proxies)):
-            rows.append([B(f"✅ Use {i + 1}", callback_data=f"proxy:use:{i}"),
+            icon = "✅" if i == active else "🔴"
+            rows.append([B(f"{icon} Use {i + 1}", callback_data=f"proxy:use:{i}"),
                          B(f"🧪 Test {i + 1}", callback_data=f"proxy:test:{i}"),
                          B(f"🗑 {i + 1}", callback_data=f"proxy:del:{i}")])
     else:
@@ -597,15 +577,15 @@ async def show_proxy_menu(update, context, edit=False):
 
 
 async def notify_removed(bot, chat_ids, removed: list[str], reason: str):
-    """Tell the user which dead proxies were deleted automatically."""
+    """Tell the user which dead or non-US proxies were deleted automatically."""
     if not removed:
         return
-    lines = [f"🗑 <b>Removed {len(removed)} dead proxy(s)</b> ({reason})", ""]
+    lines = [f"🗑 <b>Removed {len(removed)} proxy(s)</b> ({reason})", ""]
     lines += [f"❌ <code>{esc(br.mask_proxy(p))}</code>" for p in removed[:40]]
     if len(removed) > 40:
         lines.append(f"… and {len(removed) - 40} more")
     left = len(store.get("proxies"))
-    lines += ["", f"{left} proxy(s) remaining." if left else "⚠️ No proxies remaining."]
+    lines += ["", f"{left} US proxy(s) remaining." if left else "⚠️ No proxies remaining."]
     for cid in chat_ids:
         try:
             delete_later(await bot.send_message(cid, "\n".join(lines), parse_mode=ParseMode.HTML),
@@ -615,15 +595,15 @@ async def notify_removed(bot, chat_ids, removed: list[str], reason: str):
 
 
 async def check_and_clean(pw) -> tuple[int, list[str]]:
-    """Test every proxy and delete the ones with no connection. Returns (working, removed)."""
+    """Test every proxy and keep ONLY working United States proxies. Returns (working_us, removed)."""
     proxies = store.get("proxies")
     if not proxies:
         return 0, []
     results = await br.check_many(pw, proxies)
-    dead = [p for p in proxies if not isinstance(results.get(p), dict)]
-    store.remove_proxies(dead)
+    removed = [p for p in proxies if not is_us_info(results.get(p))]
+    store.remove_proxies(removed)
     store.set("last_proxy_check", time.strftime("%Y-%m-%d %H:%M"))
-    return len(proxies) - len(dead), dead
+    return len(proxies) - len(removed), removed
 
 
 async def test_all_proxies(update, context):
@@ -631,24 +611,24 @@ async def test_all_proxies(update, context):
     if not proxies:
         await reply(update, "No proxies saved.", kind="temp")
         return
-    msg = await reply(update, f"⏳ Testing {len(proxies)} proxies…", kind="temp", seconds=0)
+    msg = await reply(update, f"⏳ Testing {len(proxies)} proxies (US only)…", kind="temp", seconds=0)
     working, removed = await check_and_clean(context.application.bot_data["pw"])
-    await msg.edit_text(f"🧪 Test complete: ✅ {working} working, 🗑 {len(removed)} dead removed.",
+    await msg.edit_text(f"🧪 Test complete: ✅ {working} US working, 🗑 {len(removed)} dead/non-US removed.",
                         reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
     delete_later(msg, INFO_DELETE)
-    await notify_removed(update.get_bot(), [update.effective_chat.id], removed, "connection test")
+    await notify_removed(update.get_bot(), [update.effective_chat.id], removed, "dead or non-US")
 
 
 async def proxy_maintenance(app: Application):
-    """Every hour: test all proxies and delete the dead ones."""
+    """Every hour: test all proxies and delete dead or non-US ones."""
     await asyncio.sleep(60)
     while True:
         try:
             job = app.bot_data.get("job")
             if store.get("proxies") and not (job and not job["task"].done()):
                 working, removed = await check_and_clean(app.bot_data["pw"])
-                log.info("Hourly proxy check: %s working, %s removed", working, len(removed))
-                await notify_removed(app.bot, ALLOWED, removed, "hourly check")
+                log.info("Hourly proxy check: %s US working, %s removed", working, len(removed))
+                await notify_removed(app.bot, ALLOWED, removed, "hourly check: dead or non-US")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -657,12 +637,10 @@ async def proxy_maintenance(app: Application):
 
 
 async def pick_working_proxy(pw, progress):
-    """Decide the connection for a sign up. Returns (raw, parsed, ip_info, removed_dead).
+    """Decide the connection for a sign up. Returns (raw, parsed, ip_info, removed).
 
-    After a successful sign up, the used proxy enters a 2-hour cooldown and is skipped until ready.
-    Auto Switch on: a proxy is always used when any are saved (even if none is selected);
-    dead ones are deleted and the next working, non-cooldown one becomes active.
-    Only connection failures count. A website refusing a sign up never triggers a switch.
+    Only working United States proxies are accepted; dead or non-US proxies are removed automatically.
+    Auto Switch on: a proxy is always used when any are saved (even if none is selected).
     """
     s = store.load()
     proxies = list(s["proxies"])
@@ -671,58 +649,39 @@ async def pick_working_proxy(pw, progress):
     if not proxies or (not active and not auto):
         return None, None, None, []
 
-    now = time.time()
-    start = proxies.index(active) if active in proxies else 0
-    order = proxies[start:] + proxies[:start]
-    ready = [p for p in order if store.proxy_cooldown_remaining(p, s, now) == 0]
-
-    if not ready:
-        soonest = store.soonest_available_proxy(s)
-        if soonest:
-            idx, rem = soonest
-            raise RuntimeError(
-                f"All saved proxies are on 2-hour cooldown. Proxy {idx + 1} will be ready in "
-                f"{fmt_cooldown(rem)}. The sign up was not started on your direct connection."
-            )
-        raise RuntimeError("No proxies available. The sign up was not started on your direct connection.")
-
     if not auto:
-        cand = ready[0]
-        if cand != active:
-            await progress(
-                f"⏳ Proxy {proxies.index(active) + 1} is on cooldown — switching to proxy {proxies.index(cand) + 1}"
-            )
         try:
-            info = await br.check_ip(pw, br.parse_proxy(cand))
-            store.set("active_proxy", store.get("proxies").index(cand))
-            return cand, br.parse_proxy(cand), info, []
+            info = await br.check_ip(pw, br.parse_proxy(active))
         except Exception as e:  # noqa: BLE001
             raise RuntimeError("The selected proxy has no connection, so the sign up was not started on "
                                "your direct connection. Turn on Auto Switch or choose another proxy.") from e
+        if not is_us_info(info):
+            store.remove_proxies([active])
+            raise RuntimeError(
+                f"The selected proxy is not in the United States ({info.get('country') or 'unknown'}) and was removed. "
+                "The sign up was not started on your direct connection."
+            )
+        return active, br.parse_proxy(active), info, []
 
+    start = proxies.index(active) if active in proxies else 0
+    order = proxies[start:] + proxies[:start]
     removed = []
-    for i, cand in enumerate(ready):
-        if i or cand != active:
+    for i, cand in enumerate(order):
+        if i:
             await progress(f"🔁 Trying proxy {proxies.index(cand) + 1} of {len(proxies)}")
         try:
             info = await br.check_ip(pw, br.parse_proxy(cand))
         except Exception:  # noqa: BLE001
             removed.append(cand)
             continue
+        if not is_us_info(info):
+            removed.append(cand)
+            continue
         store.remove_proxies(removed)
         store.set("active_proxy", store.get("proxies").index(cand))
         return cand, br.parse_proxy(cand), info, removed
     store.remove_proxies(removed)
-    s_after = store.load()
-    soonest = store.soonest_available_proxy(s_after)
-    if soonest and soonest[1] > 0:
-        idx, rem = soonest
-        raise RuntimeError(
-            f"No working ready proxy found (dead ones were removed). Remaining proxies are on cooldown — "
-            f"Proxy {idx + 1} will be ready in {fmt_cooldown(rem)}. "
-            "The sign up was not started on your direct connection."
-        )
-    raise RuntimeError("None of the saved proxies has a connection (they were removed). "
+    raise RuntimeError("None of the saved proxies is a working United States proxy (they were removed). "
                        "The sign up was not started on your direct connection.")
 
 
@@ -755,29 +714,63 @@ async def proxy_test(update, context, idx):
 
 
 async def handle_proxy_text(update, context, text):
-    added, errors = [], []
+    candidates, errors = [], []
     s = store.load()
+    existing = set(s["proxies"])
     for line in [x.strip() for x in text.splitlines() if x.strip()]:
         try:
             br.parse_proxy(line)
-            s["proxies"].append(line)
-            added.append(line)
+            if line not in existing and line not in candidates:
+                candidates.append(line)
         except ValueError as e:
             errors.append(f"<code>{esc(line[:60])}</code>: {esc(e)}")
     try:
         await update.message.delete()   # contains proxy password
     except BadRequest:
         pass
-    store.save(s)
     context.user_data["await"] = None
-    out = []
-    if added:
-        out.append(f"✅ {len(added)} proxy(s) added. Your message was deleted for security.")
-        out.append("Test with 🧪, then tap ✅ Use in the Proxy menu to activate.")
+
+    if not candidates:
+        out = ["❌ Could not parse:\n" + "\n".join(errors)] if errors else ["Nothing new was added."]
+        await reply(update, "\n".join(out),
+                    M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]), kind="temp", seconds=INFO_DELETE)
+        return
+
+    msg = await reply(
+        update,
+        f"⏳ Testing {len(candidates)} proxy(s) immediately (keeping working United States proxies only)…",
+        kind="temp", seconds=0,
+    )
+    results = await br.check_many(context.application.bot_data["pw"], candidates)
+    kept, dead, non_us = [], [], []
+    for p in candidates:
+        res = results.get(p)
+        if not isinstance(res, dict):
+            dead.append(p)
+        elif is_us_info(res):
+            kept.append(p)
+        else:
+            non_us.append(p)
+
+    s = store.load()
+    for p in kept:
+        if p not in s["proxies"]:
+            s["proxies"].append(p)
+    if s["proxies"] and (s.get("active_proxy") is None or s["active_proxy"] >= len(s["proxies"])):
+        s["active_proxy"] = 0
+    s["last_proxy_check"] = time.strftime("%Y-%m-%d %H:%M")
+    store.save(s)
+
+    out = [
+        f"✅ <b>{len(kept)} working US proxy(s) saved.</b> Your message was deleted for security.",
+        f"🗑 Auto-removed: {len(dead)} dead, {len(non_us)} non-US.",
+        f"🌐 Total US proxies ready: {len(s['proxies'])}",
+    ]
     if errors:
         out.append("❌ Could not parse:\n" + "\n".join(errors))
-    await reply(update, "\n".join(out) or "Nothing was added.",
-                M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]), kind="temp", seconds=INFO_DELETE)
+    await msg.edit_text("\n".join(out), parse_mode=ParseMode.HTML,
+                        reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+    delete_later(msg, INFO_DELETE)
 
 
 # ---------------------------------------------------------------- recipes
@@ -1133,6 +1126,7 @@ async def run_job(app: Application, job: dict, su: dict):
         finally:
             job["future"] = None
 
+    used_proxy_raw = None
     try:
         await progress("🌐 Checking connection")
         try:
@@ -1142,11 +1136,12 @@ async def run_job(app: Application, job: dict, su: dict):
                                    reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
             return
         if removed:
-            await notify_removed(bot, [chat_id], removed, "no connection before sign up")
+            await notify_removed(bot, [chat_id], removed, "dead or non-US before sign up")
         if proxy:
             num = store.get("proxies").index(raw) + 1
             where = ", ".join(x for x in ((info or {}).get("city"), (info or {}).get("country")) if x)
             await progress(f"🌐 Using proxy {num}: IP {(info or {}).get('ip', '?')}" + (f" ({where})" if where else ""))
+            used_proxy_raw = raw
         else:
             await progress("🏠 Using direct connection (no proxy selected)")
         s = store.load()
@@ -1159,6 +1154,12 @@ async def run_job(app: Application, job: dict, su: dict):
         )
         result = await agent.run()
         proxy_note = ""
+        if used_proxy_raw:
+            store.remove_proxies([used_proxy_raw])
+            used_proxy_raw = None
+            left = len(store.get("proxies") or [])
+            proxy_note = (f"\n🗑 Used proxy removed ({left} US proxy(s) remaining)."
+                          if left else "\n🗑 Used proxy removed (⚠️ no proxies remaining).")
         if result.ok:
             d = agent.data
             store.add_account({
@@ -1170,20 +1171,6 @@ async def run_job(app: Application, job: dict, su: dict):
                 "dob": d.get("dob", ""),
                 "created_at": time.strftime("%Y-%m-%d %H:%M"),
             })
-            if raw:
-                proxies_now = store.get("proxies") or []
-                used_num = (proxies_now.index(raw) + 1) if raw in proxies_now else None
-                store.set_proxy_cooldown(raw, PROXY_COOLDOWN_SECONDS)
-                next_idx = store.next_available_proxy_index(after_raw=raw)
-                cd_label = fmt_cooldown(PROXY_COOLDOWN_SECONDS)
-                if next_idx is not None:
-                    store.set("active_proxy", next_idx)
-                    if used_num is not None:
-                        proxy_note = f"\n🔁 Switched to Proxy {next_idx + 1} (Proxy {used_num} on {cd_label} cooldown)."
-                    else:
-                        proxy_note = f"\n🔁 Switched to Proxy {next_idx + 1}."
-                elif used_num is not None:
-                    proxy_note = f"\n⏳ Proxy {used_num} is on {cd_label} cooldown (all proxies currently cooling down)."
         head = "✅ <b>Sign Up Completed</b>" if result.ok else "❌ <b>Sign Up Not Completed</b>"
         caption = (f"{head}\n🔗 {esc(domain)}\n📧 {esc(su['email'])}\n💬 {esc(result.message)}"
                    + proxy_note
@@ -1203,6 +1190,9 @@ async def run_job(app: Application, job: dict, su: dict):
         await bot.send_message(chat_id, f"❌ Error: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
                                reply_markup=kb_main())
     finally:
+        # Remove the used proxy even if the sign up failed, errored, or was cancelled.
+        if used_proxy_raw:
+            store.remove_proxies([used_proxy_raw])
         # the live progress log is no longer needed once the result is posted
         await delete_now(bot, chat_id, job.pop("ask_ids", []))
         if job.get("msg"):
