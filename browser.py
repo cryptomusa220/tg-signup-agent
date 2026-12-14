@@ -142,6 +142,9 @@ _SNAPSHOT_JS = r"""
       autocomplete: el.getAttribute('autocomplete') || '',
       maxlength: el.getAttribute('maxlength') || '',
       label, text, value,
+      options: tag === 'select' ? [...el.options].slice(0, 40).map(o => o.text.trim()).filter(Boolean).join('|').slice(0, 220) : '',
+      expanded: el.getAttribute('aria-expanded') || '',
+      required: el.required === true || el.getAttribute('aria-required') === 'true',
       checked: el.checked === true,
       disabled: !!el.disabled,
       in_view: r.top >= 0 && r.bottom <= window.innerHeight,
@@ -183,6 +186,12 @@ def element_line(e: dict) -> str:
         bits.append(f' text="{e["text"]}"')
     if e.get("value"):
         bits.append(f' value="{e["value"]}"')
+    if e.get("options"):
+        bits.append(f' options="{e["options"]}"')
+    if e.get("expanded"):
+        bits.append(f" expanded={e['expanded']}")
+    if e.get("required"):
+        bits.append(" REQUIRED")
     if e.get("checked"):
         bits.append(" CHECKED")
     if e.get("disabled"):
@@ -252,7 +261,10 @@ async def open_url(page: Page, url: str):
     await asyncio.sleep(3)
 
 
-async def settle(page: Page):
+async def settle(page: Page, quick: bool = False):
+    if quick:
+        await asyncio.sleep(0.4)
+        return
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
     except Exception:  # noqa: BLE001
@@ -260,34 +272,140 @@ async def settle(page: Page):
     await asyncio.sleep(1.5)
 
 
+MONTHS = ["january", "february", "march", "april", "may", "june", "july",
+          "august", "september", "october", "november", "december"]
+
+
+def _best_option(options: list[dict], wanted: str):
+    """Pick the <select> option that matches wanted ("August", "Aug", "08", "8", "1998"...)."""
+    w = wanted.strip().lower()
+    if not w:
+        return None
+    texts = [(o, o["t"].strip().lower(), str(o["v"]).strip().lower()) for o in options]
+    for o, t, v in texts:
+        if w in (t, v):
+            return o
+    if w.isdigit():
+        n = int(w)
+        for o, t, v in texts:
+            if (t.isdigit() and int(t) == n) or (v.isdigit() and int(v) == n):
+                return o
+        if 1 <= n <= 12:   # month number but the list shows month names
+            name = MONTHS[n - 1]
+            for o, t, _ in texts:
+                if t in (name, name[:3]) or t.startswith(name[:3]):
+                    return o
+    for o, t, _ in texts:
+        if len(w) >= 3 and (t.startswith(w) or w.startswith(t[:3]) and len(t) >= 3 and t[:3] == w[:3]):
+            return o
+    for o, t, _ in texts:
+        if len(w) >= 3 and w in t:
+            return o
+    return None
+
+
+async def _js_click(loc):
+    await loc.evaluate("e => { e.scrollIntoView({block: 'center'}); e.click(); }")
+
+
+async def smart_click(page: Page, loc):
+    try:
+        await loc.scroll_into_view_if_needed(timeout=4000)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await loc.click(timeout=6000)
+        return
+    except Exception:  # noqa: BLE001 - overlay, animation, zero size
+        pass
+    try:
+        await loc.click(timeout=3000, force=True)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    await _js_click(loc)
+
+
+async def smart_fill(page: Page, loc, value: str):
+    """Fill and make sure the value really stuck (React/Vue inputs sometimes ignore fill)."""
+    try:
+        await loc.scroll_into_view_if_needed(timeout=4000)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await loc.fill(value, timeout=6000)
+    except Exception:  # noqa: BLE001 - custom widget
+        pass
+    try:
+        actual = await loc.input_value(timeout=2000)
+    except Exception:  # noqa: BLE001 - not a real input (contenteditable etc.)
+        actual = None
+    if actual != value:
+        await smart_click(page, loc)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Backspace")
+        await page.keyboard.type(value, delay=35)
+    # let frameworks run their validation
+    try:
+        await loc.evaluate("e => { e.dispatchEvent(new Event('change', {bubbles: true})); e.blur && e.blur(); }")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def smart_select(page: Page, loc, value: str):
+    """Native <select> or a custom dropdown (button/div/input that opens a list)."""
+    tag = await loc.evaluate("e => e.tagName.toLowerCase()")
+    if tag == "select":
+        options = await loc.evaluate("e => [...e.options].map(o => ({v: o.value, t: o.text}))")
+        best = _best_option(options, value)
+        if not best:
+            shown = ", ".join(o["t"].strip() for o in options[:15])
+            raise ValueError(f"no option matching '{value}'. Options: {shown}")
+        await loc.select_option(value=best["v"], timeout=6000)
+        return
+    # custom dropdown: open it, then click the matching option
+    await smart_click(page, loc)
+    await asyncio.sleep(0.6)
+    if tag == "input":
+        try:
+            await page.keyboard.type(value, delay=40)
+            await asyncio.sleep(0.8)
+        except Exception:  # noqa: BLE001
+            pass
+    exact = re.compile(rf"^\s*{re.escape(value)}\s*$", re.I)
+    candidates = page.locator(
+        "[role=option], [role=menuitem], [role=listbox] li, ul li, [class*=option], [class*=Option], [class*=item]"
+    ).filter(has_text=exact)
+    count = await candidates.count()
+    for i in range(count):
+        c = candidates.nth(i)
+        if await c.is_visible():
+            await smart_click(page, c)
+            return
+    if tag == "input":
+        await page.keyboard.press("Enter")
+        return
+    raise ValueError(f"opened the dropdown but found no visible option '{value}'")
+
+
 async def do_action(page: Page, action: str, loc=None, value: str = "", seconds: float = 0):
     """Run one action. loc is a Playwright locator for element actions."""
     if action == "click":
-        try:
-            await loc.click(timeout=8000)
-        except Exception:  # noqa: BLE001 - covered by overlay etc.
-            await loc.click(timeout=5000, force=True)
+        await smart_click(page, loc)
     elif action == "fill":
-        try:
-            await loc.fill(value, timeout=8000)
-        except Exception:  # noqa: BLE001 - custom input widgets
-            await loc.click(timeout=5000)
-            await page.keyboard.press("Control+A")
-            await page.keyboard.type(value, delay=40)
+        await smart_fill(page, loc, value)
     elif action == "type":
         # Click then type key by key: works for OTP boxes that jump forward.
-        await loc.click(timeout=8000)
+        await smart_click(page, loc)
         await page.keyboard.type(value, delay=90)
     elif action == "select":
-        try:
-            await loc.select_option(label=value, timeout=8000)
-        except Exception:  # noqa: BLE001
-            await loc.select_option(value=value, timeout=8000)
+        await smart_select(page, loc, value)
     elif action == "check":
         try:
-            await loc.check(timeout=8000)
+            if not await loc.is_checked():
+                await loc.check(timeout=5000)
         except Exception:  # noqa: BLE001 - styled checkbox
-            await loc.click(timeout=5000, force=True)
+            await smart_click(page, loc)
     elif action == "press":
         await page.keyboard.press(value or "Enter")
     elif action == "scroll":
@@ -299,4 +417,12 @@ async def do_action(page: Page, action: str, loc=None, value: str = "", seconds:
         return
     else:
         raise ValueError(f"unknown action {action}")
-    await settle(page)
+    await settle(page, quick=action in ("fill", "type", "select", "check"))
+
+
+async def page_signature(page: Page) -> str:
+    try:
+        return page.url + "|" + await page.evaluate(
+            "() => (document.body ? document.body.innerText : '').slice(0, 4000)")
+    except Exception:  # noqa: BLE001
+        return page.url

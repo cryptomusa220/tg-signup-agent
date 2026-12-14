@@ -54,13 +54,24 @@ Logs are written to `data\bot.log`.
 1. Send `/menu`.
 2. **🔑 Gemini API Key**: send your key (free at aistudio.google.com/apikey). The message is deleted after saving.
 3. **🤖 Models → 📋 Model List**: tap 📋 next to a model to copy its name, then tap **⭐ Set Main Model** and paste it. Optionally set a **🛟 Backup** model, used automatically when the main model hits its rate limit.
-4. **🚀 New Sign Up**: send the link and email, optionally add instructions or a reference screenshot, then tap **▶️ Start**.
+4. **🚀 New Sign Up**: send the link, the email, then the profile details in this format (or tap **♻️ Use last details**):
+   ```
+   First name: John
+   Last name: Smith
+   Date of birth: 15/08/1998
+   Password: MyPass@2025
+   ```
+   Password is optional. Optionally add instructions or a reference screenshot, then tap **▶️ Start**.
 
-Pre-filled details can be added to the instructions, one per line:
+## Site Guides
+Use **📝 Site Guides** to tell the AI the exact steps for a site, so it goes straight through:
 ```
-password: MyPass123
-name: John Smith
+example.com
+1. Enter the email and click Continue.
+2. Enter the verification code (the page continues automatically).
+3. Enter first name, last name and date of birth, then click Continue.
 ```
+After the first successful sign up, the steps are also saved as a recipe and replayed without AI.
 
 ## Proxies
 Use **🌐 Proxy / IP** to add, test, activate and remove proxies. If the active proxy fails, the bot does not fall back to your direct connection; it stops and reports the problem.

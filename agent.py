@@ -1,10 +1,11 @@
 """The AI sign up agent.
 
-Loop: look at the page (element list + screenshot) -> ask Gemini for one
-action -> do it -> repeat, until Gemini says the account is created.
-Anything only the user knows (verification code, password, name...) is
-asked through Telegram. Successful runs are saved as a recipe per site so
-the next sign up on that site can replay the steps without the AI.
+Loop: look at the page (element list + screenshot) -> ask Gemini for the next
+actions (usually several, e.g. fill every field then click Continue) -> do
+them -> repeat, until Gemini says the account is created. Anything only the
+user knows (verification code, password...) is asked through Telegram.
+Successful runs are saved as a recipe per site so the next sign up on that
+site can replay the steps without the AI.
 """
 import asyncio
 import re
@@ -14,8 +15,9 @@ from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import browser as br
-from gemini import image_part, text_part
+import userdata as pf
 import store
+from gemini import image_part, text_part
 
 AskFn = Callable[[str, bool], Awaitable[str]]          # (question, is_secret) -> answer
 ProgressFn = Callable[[str], Awaitable[None]]
@@ -23,71 +25,87 @@ ThinkFn = Callable[[str, list], Awaitable[dict]]       # (system, parts) -> json
 
 ELEMENT_ACTIONS = {"click", "fill", "type", "select", "check"}
 PAGE_ACTIONS = {"press", "scroll", "goto", "wait"}
-SECRET_KEYS = {"password", "code", "otp", "pin", "link"}
+TERMINAL = {"done", "fail", "ask_user"}
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
-
-QUESTIONS = {
-    "password": "Please send the password to use for this site.",
-    "code": "Please send the verification code from your email.",
-    "otp": "Please send the OTP code you received.",
-    "link": "Please copy and send the verification link from your email.",
-    "name": "Which name should be used for the account?",
-    "first_name": "Please send the first name.",
-    "last_name": "Please send the last name.",
-    "username": "Please send the username to use.",
-    "phone": "Please send the phone number, including the country code.",
-}
+MAX_BATCH = 8
 
 ACTION_LABEL = {
     "click": "Clicking",
-    "fill": "Entering text",
+    "fill": "Entering",
     "type": "Typing",
     "select": "Selecting",
     "check": "Ticking",
     "press": "Pressing key",
-    "scroll": "Scrolling down",
+    "scroll": "Scrolling",
     "goto": "Opening link",
     "wait": "Waiting",
     "ask_user": "Requesting input",
-    "done": "Verifying completion",
+    "done": "Completed",
     "fail": "Stopping",
 }
 
-SYSTEM = """You are a careful browser agent. Your only job: create a new account (sign up) on the
-website for the user, using the user's email address, then stop.
+SYSTEM = """You are an expert browser automation agent. Your only job: create a new account (sign up)
+on the website for the user, with the user's email address, as efficiently as possible, then stop.
 
-Every turn you receive: the goal, the user's notes, which data keys are already known, the history of
-your previous actions, the current URL/title, a text excerpt of the page, a numbered list of the
-visible interactive elements, and a screenshot. Choose exactly ONE next action and answer with JSON:
+Each turn you receive: the goal, the user's notes, the known data, the history of previous actions
+(with whether the page changed), the URL/title, a page text excerpt, a numbered list of visible
+interactive elements, and a screenshot. Reply with JSON:
 
-{"thought": "<one short sentence, English>",
- "action": "click|fill|type|select|check|press|scroll|goto|wait|ask_user|done|fail",
- "id": <element number for click/fill/type/select/check>,
- "value": "<text for fill/type/select, key name for press e.g. Enter, url for goto>",
- "seconds": <for wait>,
- "key": "<for ask_user: short lowercase data key, e.g. code, password, name, link, phone>",
- "question": "<for ask_user: a short, polite question for the user, in English>",
- "reason": "<for done/fail: one short professional sentence for the user, in English>"}
+{"thought": "<one short sentence>",
+ "actions": [ <1 to 8 actions, executed in order> ]}
 
-Rules:
-- Never type the user's personal data literally. Use placeholders: {{email}}, {{password}},
-  {{code}}, {{name}}, {{first_name}}, {{last_name}}, {{username}}, {{phone}}. The program fills them
-  in and will ask the user for any that are not known yet. Never invent a password or personal data.
-- Prefer signing up with email. Do NOT use "Continue with Google/Apple/Facebook/GitHub" or any social
-  login unless the notes say so. If the page is a login page, look for "Sign up"/"Create account".
-- Close cookie banners or popups only if they block what you need.
-- When the site says a code was sent to the email, use ask_user with key "code", then enter it.
-  For several one-character boxes, use action "type" on the FIRST box with value {{code}}.
-  If the email contains a link instead of a code, use ask_user with key "link", then goto {{link}}.
-- Tick required "I agree to the terms" checkboxes. Leave marketing/newsletter boxes unticked.
-- If a CAPTCHA, "verify you are human" check, or a phone-only verification you cannot complete
-  appears, return fail and say so in reason. Never try to solve or bypass a CAPTCHA.
-- If the site says the email is already registered, return fail and say so.
-- If an action fails twice, try a different approach (another element, press Enter, scroll) instead
-  of repeating it. Use wait if the page is still loading.
-- Return done as soon as the account is clearly created: a dashboard, a welcome/onboarding screen,
-  or "account created". Optional onboarding questions after that are not needed; just return done.
-- Elements marked (below, scroll) are off screen but you can still act on them by id.
+Each action is one of:
+ {"action": "fill",   "id": N, "value": "..."}     type into a text/email/password/date input
+ {"action": "type",   "id": N, "value": "..."}     click then type key by key (split OTP boxes)
+ {"action": "select", "id": N, "value": "..."}     pick an option in a <select> or a custom dropdown
+ {"action": "check",  "id": N}                     tick a checkbox/radio
+ {"action": "click",  "id": N}                     click a button/link/element
+ {"action": "press",  "value": "Enter"}            press a key
+ {"action": "scroll"}                               scroll down
+ {"action": "wait",   "seconds": 3}                wait for loading
+ {"action": "goto",   "value": "https://..."}      open a URL
+ {"action": "ask_user", "key": "code", "question": "..."}   ask the user (must be the LAST action)
+ {"action": "done", "reason": "..."}               account created (must be the ONLY action)
+ {"action": "fail", "reason": "..."}               cannot continue (must be the ONLY action)
+
+EFFICIENCY RULES
+- Fill ALL fields of the current form in ONE turn (name, email, password, date of birth, checkboxes),
+  then put the submit/continue click as the LAST action of the same turn.
+- Element numbers are only valid for the current page. Never act after a click that loads a new page.
+- If the history says "page did not change" after a click, do not repeat the same click: look for a
+  validation error, an unfilled REQUIRED field, an unticked terms box, or a DISABLED button, and fix it.
+
+DATA RULES
+- Never type personal data literally. Use placeholders: {{email}}, {{password}}, {{code}},
+  {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}.
+- Date of birth: {{dob_day}} (08), {{dob_day_plain}} (8), {{dob_month}} (08), {{dob_month_plain}} (8),
+  {{dob_month_name}} (August), {{dob_month_short}} (Aug), {{dob_year}}, {{dob_iso}} (YYYY-MM-DD, for
+  <input type=date>), {{dob}} (DD/MM/YYYY), {{dob_us}} (MM/DD/YYYY). Look at the options="..." of each
+  dropdown and choose the placeholder in the same format.
+- Unknown values are asked automatically when a placeholder is used. Never invent passwords or data.
+
+TYPICAL FLOW (most sites)
+ 1. Enter the email, click Continue -> a code is emailed.
+ 2. ask_user for the code, enter it, click Continue/Verify.
+ 3. Fill first name, last name and date of birth (and password if asked), tick terms, click
+    Continue/Create -> account created.
+Each of these pages should take ONE turn (two for the code: ask, then enter and continue).
+
+SITE RULES
+- Prefer email sign up. Never use "Continue with Google/Apple/Facebook/GitHub" unless the notes say so.
+  On a login page, look for "Sign up" / "Create account".
+- Accept cookie banners in the same turn as other actions if they block the page.
+- Verification code sent by email: ask_user with key "code". For several one-character boxes, use
+  "type" on the FIRST box with {{code}}. Most sites continue automatically once the code is entered;
+  still add the Continue/Verify click after it (it is skipped automatically if the page moves on).
+  If the email contains a link instead, ask_user key "link",
+  then goto {{link}}.
+- Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
+- CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
+- Email already registered: fail and say so.
+- done as soon as the account clearly exists (dashboard, welcome or onboarding screen). Optional
+  onboarding questions are not needed.
+- Questions and reasons are short, professional English sentences.
 """
 
 
@@ -111,26 +129,70 @@ class SignupJob:
     def __init__(self, pw, think: ThinkFn, ask: AskFn, progress: ProgressFn, *,
                  url: str, email: str, data: dict | None = None, notes: str = "",
                  hint_image: bytes | None = None, proxy: dict | None = None,
-                 headless: bool = True, use_recipes: bool = True, max_steps: int = 30):
+                 headless: bool = True, use_recipes: bool = True, max_steps: int = 40):
         self.pw, self.think, self.ask, self.progress = pw, think, ask, progress
         self.url, self.notes, self.hint = url, notes, hint_image
         self.proxy, self.headless = proxy, headless
         self.use_recipes, self.max_steps = use_recipes, max_steps
-        self.data = {"email": email, **(data or {})}
+        self.data = {"email": email}
+        for k, v in (data or {}).items():
+            self.data[pf.norm_key(k)] = v
+        pf.derive(self.data)
         self.history: list[str] = []
         self.steps: list[dict] = []
         self.page = None
 
-    # ------------------------------------------------------------ helpers
+    # ------------------------------------------------------------ data
+
+    async def _ask_key(self, key: str, question: str | None = None):
+        key = pf.norm_key(key)
+        secret = key in pf.SECRET_KEYS
+        q = pf.question_for(key, question)
+        for _ in range(3):
+            answer = (await self.ask(q, secret)).strip()
+            if key == "dob" and not pf.parse_dob(answer):
+                q = "That date was not recognized.\n" + pf.EXAMPLES["dob"]
+                continue
+            self.data[key] = answer
+            pf.derive(self.data)
+            return
+        raise RuntimeError("A valid date of birth was not provided")
 
     async def _value(self, template: str) -> str:
         template = str(template or "")
-        for key in PLACEHOLDER.findall(template):
-            k = key.lower()
+        for raw in PLACEHOLDER.findall(template):
+            k = pf.norm_key(raw)
+            if k in self.data:
+                continue
+            if k.startswith("dob"):
+                await self._ask_key("dob")
+            elif k == "name" and not self.data.get("first_name"):
+                await self._ask_key("first_name")
+                await self._ask_key("last_name")
+            else:
+                await self._ask_key(k)
             if k not in self.data:
-                q = QUESTIONS.get(k, f"What should be entered for '{k}'?")
-                self.data[k] = (await self.ask(q, k in SECRET_KEYS)).strip()
-        return PLACEHOLDER.sub(lambda m: self.data[m.group(1).lower()], template)
+                raise ValueError(f"unknown placeholder {{{{{raw}}}}}")
+        return PLACEHOLDER.sub(lambda m: self.data[pf.norm_key(m.group(1))], template)
+
+    def _known_data(self) -> str:
+        out = []
+        for k in sorted(self.data):
+            if k.startswith("dob_"):
+                continue
+            out.append(f"{k}=(provided)" if k in pf.SECRET_KEYS else f"{k}={self.data[k]}")
+        if "dob" in self.data:
+            out.append("dob_* placeholders available")
+        return ", ".join(out)
+
+    async def _auto_advanced(self, before: str) -> bool:
+        """Many sites submit by themselves once the code is typed. Wait up to 5s to see."""
+        for _ in range(10):
+            await asyncio.sleep(0.5)
+            if await br.page_signature(self.page) != before:
+                await br.settle(self.page)
+                return True
+        return False
 
     async def _shot(self) -> bytes | None:
         try:
@@ -148,18 +210,25 @@ class SignupJob:
     async def _replay(self, recipe: dict) -> bool:
         steps = recipe.get("steps", [])
         await self.progress(f"📚 Saved recipe found ({len(steps)} steps). Running it without AI.")
-        misses = 0
+        misses, skip_click = 0, False
         for i, st in enumerate(steps, 1):
             a = st["action"]
+            skip_this = skip_click and a == "click"
+            skip_click = False          # only the step right after the code can be skipped
             try:
                 if a == "ask_user":
-                    key = st["key"]
-                    if key not in self.data:
-                        self.data[key] = (await self.ask(st["question"], key in SECRET_KEYS)).strip()
+                    if pf.norm_key(st["key"]) not in self.data:
+                        await self._ask_key(st["key"], st.get("question"))
                 elif a in ELEMENT_ACTIONS:
+                    if skip_this:
+                        self.history.append("(recipe) skipped Continue: the site advanced after the code")
+                        continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
                     loc = await br.resolve(self.page, st["locator"])
+                    before = await br.page_signature(self.page)
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
+                    if "{{code}}" in str(st.get("value", "")).replace(" ", ""):
+                        skip_click = await self._auto_advanced(before)
                 else:
                     await br.do_action(self.page, a, None, await self._value(st.get("value", "")),
                                        st.get("seconds", 0))
@@ -182,88 +251,122 @@ class SignupJob:
     # ------------------------------------------------------------ AI loop
 
     def _prompt(self, snap: dict, step: int) -> str:
-        known = ", ".join(sorted(self.data.keys()))
-        hist = "\n".join(self.history[-15:]) or "(nothing yet)"
+        hist = "\n".join(self.history[-20:]) or "(nothing yet)"
         elements = "\n".join(br.element_line(e) for e in snap["elements"]) or "(no interactive elements)"
+        guide = store.guide_for(domain_of(self.url))
         return (
             f"GOAL: sign up for a new account at {self.url} using {{{{email}}}}.\n"
-            f"USER NOTES: {self.notes or '(none)'}\n"
-            f"KNOWN DATA KEYS: {known}\n"
-            f"STEP {step} of {self.max_steps}\n\n"
+            + (f"SITE GUIDE (known sign up flow for this site, follow it):\n{guide}\n" if guide else "")
+            + f"USER NOTES: {self.notes or '(none)'}\n"
+            f"KNOWN DATA: {self._known_data()}\n"
+            f"TURN {step} of {self.max_steps}\n\n"
             f"HISTORY:\n{hist}\n\n"
             f"URL: {snap['url']}\nTITLE: {snap['title']}\n\n"
             f"PAGE TEXT (excerpt):\n{snap['text']}\n\n"
             f"ELEMENTS:\n{elements}\n"
         )
 
-    async def _ai_loop(self, start_step: int = 1) -> Result:
-        errors_in_row = 0
-        last_sig, same_count = None, 0
-        for step in range(start_step, self.max_steps + 1):
+    @staticmethod
+    def _describe(el: dict | None) -> str:
+        if not el:
+            return ""
+        return (el.get("label") or el.get("placeholder") or el.get("aria") or el.get("text")
+                or el.get("name") or el.get("type") or el["tag"])[:40]
+
+    async def _ai_loop(self) -> Result:
+        failed_turns = 0
+        for step in range(1, self.max_steps + 1):
             snap = await br.snapshot(self.page)
             shot = await self._shot()
             parts = [text_part(self._prompt(snap, step))]
             if shot:
                 parts += [text_part("Current screenshot:"), image_part(shot)]
-            if self.hint and step <= start_step + 2:
+            if self.hint and step <= 3:
                 parts += [text_part("Reference screenshot sent by the user (hint):"),
                           image_part(self.hint)]
 
             decision = await self.think(SYSTEM, parts)
-            action = str(decision.get("action", "")).lower().strip()
-            el_id = decision.get("id")
-            el = next((e for e in snap["elements"] if str(e["id"]) == str(el_id)), None)
-            what = ""
-            if el:
-                what = el.get("text") or el.get("label") or el.get("placeholder") or el.get("aria") \
-                    or el.get("name") or el.get("type") or el["tag"]
-            await self.progress(f"🤖 Step {step}: {ACTION_LABEL.get(action, action)}"
-                                + (f" ({what[:40]})" if what else ""))
-
-            if action == "done":
-                return await self._finish(True, decision.get("reason") or "Account created.")
-            if action == "fail":
-                return await self._finish(False, decision.get("reason") or "The AI could not complete the sign up.")
-
-            if action == "ask_user":
-                key = re.sub(r"[^a-z0-9_]", "_", str(decision.get("key") or "answer").lower())
-                question = decision.get("question") or QUESTIONS.get(key, "Please reply:")
-                self.data[key] = (await self.ask(question, key in SECRET_KEYS)).strip()
-                self.steps.append({"action": "ask_user", "key": key, "question": question})
-                self.history.append(f"{step}. ask_user key={key} -> user answered")
-                errors_in_row = 0
+            actions = decision.get("actions")
+            if not isinstance(actions, list):
+                actions = [decision] if decision.get("action") else []
+            actions = [a for a in actions if isinstance(a, dict)][:MAX_BATCH]
+            if not actions:
+                self.history.append(f"T{step}. (no action returned)")
+                failed_turns += 1
+                if failed_turns >= 4:
+                    return await self._finish(False, "Stopped: the AI returned no usable actions.")
                 continue
 
-            template = str(decision.get("value") or "")
-            sig = (action, str(el_id), template)
-            same_count = same_count + 1 if sig == last_sig else 1
-            last_sig = sig
+            start_sig = await br.page_signature(self.page)
+            start_url = self.page.url
+            turn_errors, labels, asked = 0, [], False
 
-            try:
-                if action in ELEMENT_ACTIONS:
-                    if not el:
-                        raise ValueError(f"element {el_id} not found in list")
-                    loc = br.by_agent_id(self.page, el_id)
-                    await br.do_action(self.page, action, loc, await self._value(template))
-                    self.steps.append({"action": action, "locator": br.locator_spec(el),
-                                       "value": template, "desc": what[:60]})
-                elif action in PAGE_ACTIONS:
-                    await br.do_action(self.page, action, None, await self._value(template),
-                                       decision.get("seconds", 0))
-                    if action != "wait":
-                        self.steps.append({"action": action, "value": template})
-                else:
-                    raise ValueError(f"unknown action '{action}'")
-                note = " (same action repeated, try something else)" if same_count >= 3 else ""
-                self.history.append(f"{step}. {action} [{el_id}] '{what[:40]}' value='{template}' -> ok{note}")
-                errors_in_row = 0
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # noqa: BLE001
-                errors_in_row += 1
-                self.history.append(f"{step}. {action} [{el_id}] value='{template}' -> ERROR {str(e)[:150]}")
-                if errors_in_row >= 4:
-                    return await self._finish(False, "Stopped after several consecutive failed actions.")
+            for n, act in enumerate(actions, 1):
+                action = str(act.get("action", "")).lower().strip()
+                el = next((e for e in snap["elements"] if str(e["id"]) == str(act.get("id"))), None)
+                what = self._describe(el)
+                label = ACTION_LABEL.get(action, action) + (f" ({what})" if what else "")
+
+                if action in ("done", "fail"):
+                    labels.append(label)
+                    await self.progress(f"🤖 Step {step}: " + ", ".join(labels))
+                    if action == "done":
+                        return await self._finish(True, act.get("reason") or "Account created.")
+                    return await self._finish(False, act.get("reason") or "The AI could not complete the sign up.")
+                if action == "ask_user":
+                    labels.append(label)
+                    await self.progress(f"🤖 Step {step}: " + ", ".join(labels))
+                    asked = True
+                    key = pf.norm_key(act.get("key") or "answer")
+                    await self._ask_key(key, act.get("question"))
+                    self.steps.append({"action": "ask_user", "key": key, "question": act.get("question")})
+                    self.history.append(f"T{step}.{n} ask_user key={key} -> user answered")
+                    break
+
+                if self.page.url != start_url:
+                    self.history.append(f"T{step}.{n} skipped remaining actions: a new page loaded")
+                    break
+                labels.append(label)
+
+                template = str(act.get("value") or "")
+                try:
+                    if action in ELEMENT_ACTIONS:
+                        if not el:
+                            raise ValueError(f"element {act.get('id')} is not in the list")
+                        loc = br.by_agent_id(self.page, el["id"])
+                        before = await br.page_signature(self.page)
+                        await br.do_action(self.page, action, loc, await self._value(template))
+                        self.steps.append({"action": action, "locator": br.locator_spec(el),
+                                           "value": template, "desc": what})
+                        if "{{code}}" in template.replace(" ", "") and await self._auto_advanced(before):
+                            self.history.append(f"T{step}.{n} {action} code -> ok, the site continued "
+                                                "automatically (no Continue click needed)")
+                            break
+                    elif action in PAGE_ACTIONS:
+                        await br.do_action(self.page, action, None, await self._value(template),
+                                           act.get("seconds", 0))
+                        if action != "wait":
+                            self.steps.append({"action": action, "value": template})
+                    else:
+                        raise ValueError(f"unknown action '{action}'")
+                    self.history.append(f"T{step}.{n} {action} [{act.get('id', '')}] '{what}' "
+                                        f"value='{template}' -> ok")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    turn_errors += 1
+                    self.history.append(f"T{step}.{n} {action} [{act.get('id', '')}] '{what}' "
+                                        f"value='{template}' -> ERROR {str(e)[:160]}")
+                    break   # later actions in this turn depended on this one
+
+            if not asked:
+                await self.progress(f"🤖 Step {step}: " + ", ".join(labels) + (" ⚠️" if turn_errors else ""))
+            await br.settle(self.page)
+            if not asked and not turn_errors and await br.page_signature(self.page) == start_sig:
+                self.history.append(f"T{step} result: page did not change")
+            failed_turns = failed_turns + 1 if turn_errors else 0
+            if failed_turns >= 5:
+                return await self._finish(False, "Stopped after several consecutive failed actions.")
         return await self._finish(False, f"Stopped: not finished within {self.max_steps} steps.")
 
     async def _finish(self, ok: bool, message: str) -> Result:
@@ -295,8 +398,8 @@ class SignupJob:
             if recipe:
                 used_recipe = True
                 await self._replay(recipe)
-                # one AI look afterwards to confirm the account really exists
-            result = await self._ai_loop(start_step=1)
+                # the AI loop then confirms the account exists, or finishes what is left
+            result = await self._ai_loop()
             result.used_recipe = used_recipe
             return result
         except asyncio.CancelledError:

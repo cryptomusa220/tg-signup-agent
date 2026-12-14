@@ -25,7 +25,7 @@ Phone (Telegram) <-> Telegram servers <-> bot.py on the PC
 1. The bot long-polls Telegram for new messages, so no public IP or open port is needed.
 2. A sign up launches a new Chromium instance and opens the link.
 3. On each step, the visible interactive elements (numbered), a page text excerpt and a screenshot are sent to Gemini.
-4. Gemini returns one action, e.g. `{"action": "fill", "id": 4, "value": "{{email}}"}`. The AI never writes the real email, password or code; it uses `{{...}}` placeholders that the program fills in, asking the user in Telegram when a value is unknown.
+4. Gemini returns a batch of actions for the whole page (fill every field, then click Continue), e.g. `{"action": "fill", "id": 4, "value": "{{email}}"}`. Typed values are verified, dropdowns (native and custom) are matched by text, and the bot reports when a click did not change the page. The AI never writes the real email, password or code; it uses `{{...}}` placeholders that the program fills in, asking the user in Telegram when a value is unknown.
 5. When the site sends a verification code, the AI requests it (`ask_user`), the bot asks you, and the sign up continues from the same page.
 6. When the account is created, the AI returns `done` and the final screenshot is sent.
 
@@ -39,7 +39,8 @@ After a successful sign up, the steps are saved to `data/recipes/<site>.json`. T
 | `agent.py` | AI loop, recipe saving and replay |
 | `browser.py` | Chromium launch, page snapshot, actions, proxy parsing, IP check |
 | `gemini.py` | Gemini REST client: model list, model guidance, JSON responses |
-| `store.py` | Reading and writing `data/settings.json` and recipes |
+| `store.py` | Reading and writing `data/settings.json`, recipes and site guides |
+| `userdata.py` | Profile fields, date of birth parsing and the `{{dob_*}}` placeholders |
 | `setup.bat`, `start.bat`, `start_hidden.vbs`, `stop.bat`, `autostart_on.bat`, `autostart_off.bat` | Windows install, start, stop, auto start |
 
 ## Telegram menu
@@ -48,6 +49,7 @@ After a successful sign up, the steps are saved to `data/recipes/<site>.json`. T
 - 🤖 Models: every model available to the key, with guidance on when to use each and one-tap 📋 copy buttons. Set main/backup, test.
 - 🌐 Proxy / IP: add, list, activate, test (shows IP, location and provider), remove, disable.
 - 📚 Recipes: list, remove, enable/disable.
+- 📝 Site Guides: per-site step instructions for the AI (built-in ones in `site_guides.json`, yours override them).
 - 📊 Status, ❓ Help. Commands: /menu /signup /cancel /models /proxy /status /myid
 
 ## Possible next steps

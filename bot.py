@@ -24,13 +24,14 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 import browser as br
 import gemini
 import store
+import userdata as pf
 from agent import SignupJob, domain_of
 
 load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_STEPS = int(os.getenv("MAX_STEPS", "30") or 30)
+MAX_STEPS = int(os.getenv("MAX_STEPS", "40") or 40)
 ANSWER_TIMEOUT = 600  # seconds the bot waits for a code / answer
 
 # ---------------------------------------------------------------- logging
@@ -51,13 +52,18 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-NOTE_KEYS = {
-    "password": "password", "pass": "password",
-    "name": "name", "full name": "name",
-    "first name": "first_name", "first_name": "first_name",
-    "last name": "last_name", "last_name": "last_name",
-    "username": "username", "phone": "phone",
-}
+PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone")
+PROFILE_PROMPT = (
+    "👤 <b>Profile Details</b>\n"
+    "Most sites ask for these. Send them in this format:\n\n"
+    "<code>First name: John\n"
+    "Last name: Smith\n"
+    "Date of birth: 15/08/1998\n"
+    "Password: MyPass@2025</code>\n\n"
+    "• Date format: <b>DD/MM/YYYY</b>\n"
+    "• Password is optional. If omitted, you will be asked when the site needs it.\n"
+    "• Your message is deleted after it is read."
+)
 
 
 def esc(s) -> str:
@@ -71,7 +77,8 @@ def kb_main():
         [B("🚀 New Sign Up", callback_data="su:new")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("🌐 Proxy / IP", callback_data="proxy:menu"), B("📚 Recipes", callback_data="rec:menu")],
-        [B("📊 Status", callback_data="status"), B("❓ Help", callback_data="help")],
+        [B("📝 Site Guides", callback_data="guide:menu"), B("📊 Status", callback_data="status")],
+        [B("❓ Help", callback_data="help")],
     ])
 
 
@@ -142,12 +149,13 @@ HELP = (
     "2. <b>🤖 Models</b>: open the model list, tap 📋 to copy a model name, then tap "
     "<b>Set Main Model</b> and paste it. Optionally set a backup model; it is used automatically "
     "when the main model hits its rate limit.\n"
-    "3. <b>🚀 New Sign Up</b>: send the link and the email address, add optional instructions or a "
-    "reference screenshot, then tap Start.\n"
+    "3. <b>🚀 New Sign Up</b>: send the link, the email address and the profile details "
+    "(name, date of birth, optional password), add optional instructions or a reference screenshot, "
+    "then tap Start.\n"
     "4. When a verification code is needed, the bot will ask for it. A screenshot is sent when "
     "the sign up finishes.\n\n"
-    "<b>Pre-filled details</b> (one per line in the instructions):\n"
-    "<code>password: MyPass123</code>\n<code>name: John Smith</code>\n\n"
+    "<b>Profile format</b>:\n"
+    "<code>First name: John\nLast name: Smith\nDate of birth: 15/08/1998\nPassword: MyPass@2025</code>\n\n"
     "You can also send a link directly to start a sign up.\n\n"
     "Commands: /menu /signup /cancel /models /proxy /status /myid"
 )
@@ -479,6 +487,55 @@ async def show_recipe_menu(update, context, edit=True):
     await reply(update, "\n".join(lines), M(rows), edit)
 
 
+# ---------------------------------------------------------------- site guides
+
+GUIDE_EXAMPLE = (
+    "<code>example.com\n"
+    "1. Enter the email and click Continue.\n"
+    "2. Enter the verification code and click Continue.\n"
+    "3. Enter first name, last name and date of birth, then click Continue.</code>"
+)
+
+
+async def show_guide_menu(update, context, edit=True):
+    user = {k.lower(): v for k, v in (store.get("site_guides") or {}).items()}
+    builtin = [d for d in store.all_guides() if d not in user]
+    lines = ["📝 <b>Site Guides</b>",
+             "A guide tells the AI the exact sign up steps for a site, so it does not waste steps "
+             "exploring. It is used together with recipes.", ""]
+    rows = []
+    for i, d in enumerate(sorted(user)):
+        lines.append(f"{i + 1}. {esc(d)}")
+        rows.append([B(f"👁 {d[:28]}", callback_data=f"guide:view:{i}"),
+                     B("🗑", callback_data=f"guide:del:{i}")])
+    if builtin:
+        lines.append("Built-in: " + esc(", ".join(sorted(builtin))))
+    if not user and not builtin:
+        lines.append("No guides yet.")
+    rows.append([B("➕ Add / Replace Guide", callback_data="guide:add")])
+    rows.append([B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit)
+
+
+async def handle_guide_text(update, context, text):
+    lines = [x.rstrip() for x in text.strip().splitlines() if x.strip()]
+    if len(lines) < 2:
+        await reply(update, "❌ Send the site on the first line and the steps below it, for example:\n\n"
+                    + GUIDE_EXAMPLE)
+        return
+    first = lines[0].strip()
+    domain = domain_of(first if "://" in first else "https://" + first)
+    if not domain or "." not in domain:
+        await reply(update, "❌ The first line must be the site, e.g. <code>example.com</code>")
+        return
+    guides = store.get("site_guides") or {}
+    guides[domain] = "\n".join(lines[1:])
+    store.set("site_guides", guides)
+    context.user_data["await"] = None
+    await reply(update, f"✅ Guide saved for <b>{esc(domain)}</b>.",
+                M([[B("📝 Site Guides", callback_data="guide:menu")], [B("◀️ Main Menu", callback_data="menu")]]))
+
+
 # ---------------------------------------------------------------- sign up flow
 
 async def start_signup_flow(update, context, url: str | None = None):
@@ -513,28 +570,78 @@ def normalize_url(text: str) -> str | None:
 
 async def show_ready(update, context):
     su = context.user_data["su"]
-    extra = ", ".join(sorted(su["data"])) or "None"
+    d = su["data"]
+    name = d.get("name") or " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x)
     text = ("🧾 <b>Ready to Start</b>\n"
             f"🔗 {esc(su['url'])}\n📧 {esc(su['email'])}\n"
+            f"👤 Name: {esc(name) or 'Ask when needed'}\n"
+            f"🎂 Date of birth: {esc(d.get('dob')) or 'Ask when needed'}\n"
+            f"🔐 Password: {'Provided' if d.get('password') else 'Ask when needed'}\n"
             f"📝 Instructions: {esc(' / '.join(su['notes'])) or 'None'}\n"
-            f"🔐 Pre-filled details: {esc(extra)}\n"
             f"🖼 Reference screenshot: {'Attached' if su['hint'] else 'None'}\n\n"
-            "Send more instructions or a screenshot now, or tap Start.")
+            "Optionally send extra instructions or a reference screenshot now, then tap Start.")
     await reply(update, text, M([[B("▶️ Start", callback_data="su:start")],
                                  [B("❌ Cancel", callback_data="su:cancel")]]))
 
 
-def parse_notes(su: dict, text: str):
+def parse_fields(text: str) -> tuple[dict, list]:
+    """Split 'Key: value' lines into profile fields; everything else is a free-text note."""
+    fields, notes = {}, []
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
-        m = re.match(r"^([^:：]{1,20})\s*[:：]\s*(.+)$", line)
-        key = NOTE_KEYS.get(m.group(1).strip().lower()) if m else None
-        if key:
-            su["data"][key] = m.group(2).strip()
+        m = re.match(r"^([^:：]{1,25})\s*[:：]\s*(.+)$", line)
+        key = pf.norm_key(m.group(1)) if m else None
+        if key in PROFILE_FIELDS:
+            fields[key] = m.group(2).strip()
         else:
-            su["notes"].append(line)
+            notes.append(line)
+    return fields, notes
+
+
+def parse_notes(su: dict, text: str):
+    fields, notes = parse_fields(text)
+    su["data"].update(fields)
+    su["notes"] += notes
+
+
+async def ask_profile(update, context):
+    context.user_data["await"] = "su_profile"
+    last = store.get("last_profile") or {}
+    rows = []
+    if last.get("first_name") or last.get("dob"):
+        summary = " ".join(x for x in (last.get("first_name"), last.get("last_name")) if x)
+        if last.get("dob"):
+            summary += f", {last['dob']}"
+        rows.append([B(f"♻️ Use last details ({summary[:40]})", callback_data="su:profile_last")])
+    rows.append([B("⏭ Skip", callback_data="su:profile_skip")])
+    await reply(update, PROFILE_PROMPT, M(rows))
+
+
+async def handle_profile_text(update, context, text):
+    su = context.user_data["su"]
+    fields, notes = parse_fields(text)
+    try:
+        await update.message.delete()
+    except BadRequest:
+        pass
+    if not fields:
+        await reply(update, "❌ No details were recognized. Please use the format shown:\n\n"
+                            "<code>First name: John\nLast name: Smith\nDate of birth: 15/08/1998</code>")
+        return
+    if "dob" in fields and not pf.parse_dob(fields["dob"]):
+        await reply(update, "❌ The date of birth was not recognized.\n"
+                            "Please use <b>DD/MM/YYYY</b>, for example <code>Date of birth: 15/08/1998</code>")
+        return
+    if "dob" in fields:
+        d, mth, y = pf.parse_dob(fields["dob"])
+        fields["dob"] = f"{d:02d}/{mth:02d}/{y}"
+    su["data"].update(fields)
+    su["notes"] += notes
+    store.set("last_profile", {k: v for k, v in su["data"].items() if k in ("first_name", "last_name", "name", "dob")})
+    context.user_data["await"] = "su_notes"
+    await show_ready(update, context)
 
 
 async def launch_job(update, context):
@@ -717,8 +824,36 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             store.delete_recipe(recs[i][0])
         await show_recipe_menu(update, context)
 
+    elif data == "guide:menu":
+        await show_guide_menu(update, context)
+    elif data == "guide:add":
+        ud["await"] = "guide"
+        await reply(update, "✏️ Send the site on the first line and the steps below it:\n\n" + GUIDE_EXAMPLE)
+    elif data.startswith("guide:"):
+        _, op, n = data.split(":")
+        guides = store.get("site_guides") or {}
+        keys = sorted(guides, key=str.lower)
+        i = int(n)
+        if i < len(keys):
+            if op == "view":
+                await reply(update, f"📝 <b>{esc(keys[i])}</b>\n\n{esc(guides[keys[i]])}",
+                            M([[B("◀️ Site Guides", callback_data="guide:menu")]]))
+                return
+            if op == "del":
+                guides.pop(keys[i])
+                store.set("site_guides", guides)
+        await show_guide_menu(update, context)
+
     elif data == "su:new":
         await start_signup_flow(update, context)
+    elif data in ("su:profile_last", "su:profile_skip"):
+        if "su" not in ud:
+            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            return
+        if data == "su:profile_last":
+            ud["su"]["data"].update(store.get("last_profile") or {})
+        ud["await"] = "su_notes"
+        await show_ready(update, context)
     elif data == "su:start":
         await launch_job(update, context)
     elif data == "su:cancel":
@@ -760,6 +895,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_model_text(update, context, text, waiting.split("_")[1])
     elif waiting == "proxy":
         await handle_proxy_text(update, context, text)
+    elif waiting == "guide":
+        await handle_guide_text(update, context, text)
     elif waiting == "su_url":
         url = normalize_url(text)
         if not url:
@@ -774,8 +911,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, "❌ That does not look like a valid email address. Please send it again, or /cancel")
             return
         ud["su"]["email"] = email
-        ud["await"] = "su_notes"
-        await show_ready(update, context)
+        await ask_profile(update, context)
+    elif waiting == "su_profile":
+        await handle_profile_text(update, context, text)
     elif waiting == "su_notes":
         parse_notes(ud["su"], text)
         if any(k == "password" for k in ud["su"]["data"]):

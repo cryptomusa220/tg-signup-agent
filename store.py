@@ -21,6 +21,8 @@ DEFAULTS = {
     "proxies": [],          # list of proxy strings exactly as the user typed them
     "active_proxy": None,   # index into proxies, or None for home internet
     "use_recipes": True,
+    "last_profile": {},     # first/last name, date of birth from the previous sign up
+    "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
 }
 
 _lock = threading.Lock()
@@ -118,3 +120,32 @@ def delete_recipe(domain: str) -> bool:
         f.unlink()
         return True
     return False
+
+
+# ---------------------------------------------------------------- site guides
+
+DEFAULT_GUIDES_FILE = BASE_DIR / "site_guides.json"
+
+
+def _default_guides() -> dict:
+    if DEFAULT_GUIDES_FILE.exists():
+        try:
+            return json.loads(DEFAULT_GUIDES_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def all_guides() -> dict:
+    """Built-in guides shipped with the bot, overridden by the user's own."""
+    merged = {k.lower(): v for k, v in _default_guides().items() if not k.startswith("_")}
+    merged.update({k.lower(): v for k, v in (load().get("site_guides") or {}).items()})
+    return merged
+
+
+def guide_for(domain: str):
+    domain = domain.lower()
+    for d, text in all_guides().items():
+        if domain == d or domain.endswith("." + d):
+            return text
+    return None
