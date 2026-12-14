@@ -6,6 +6,7 @@ the Gemini API key, the chosen models, the proxy list and the saved recipes.
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -26,6 +27,7 @@ DEFAULTS = {
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
+    "proxy_cooldowns": {},  # proxy string -> unix timestamp when 2-hour cooldown ends
 }
 
 _lock = threading.Lock()
@@ -78,6 +80,62 @@ def active_proxy_string():
     if idx is None or idx < 0 or idx >= len(proxies):
         return None
     return proxies[idx]
+
+
+def proxy_cooldown_remaining(raw: str, data: dict | None = None, now: float | None = None) -> int:
+    """Seconds remaining in cooldown for a proxy, or 0 if ready to use."""
+    if not raw:
+        return 0
+    data = load() if data is None else data
+    until = (data.get("proxy_cooldowns") or {}).get(raw)
+    if not until:
+        return 0
+    rem = int(until - (time.time() if now is None else now))
+    return rem if rem > 0 else 0
+
+
+def set_proxy_cooldown(raw: str, seconds: int) -> None:
+    """Put a proxy on cooldown for `seconds` and prune expired entries."""
+    if not raw or seconds <= 0:
+        return
+    now = time.time()
+    data = load()
+    proxies = data.get("proxies") or []
+    cooldowns = {k: v for k, v in (data.get("proxy_cooldowns") or {}).items()
+                 if v > now and k in proxies}
+    cooldowns[raw] = now + seconds
+    data["proxy_cooldowns"] = cooldowns
+    save(data)
+
+
+def next_available_proxy_index(after_raw: str | None = None, data: dict | None = None) -> int | None:
+    """Index of the next proxy not on cooldown (wrapping around), or None if all are cooling down."""
+    data = load() if data is None else data
+    proxies = data.get("proxies") or []
+    if not proxies:
+        return None
+    now = time.time()
+    start = (proxies.index(after_raw) + 1) % len(proxies) if after_raw in proxies else 0
+    for offset in range(len(proxies)):
+        idx = (start + offset) % len(proxies)
+        if proxy_cooldown_remaining(proxies[idx], data, now) == 0:
+            return idx
+    return None
+
+
+def soonest_available_proxy(data: dict | None = None) -> tuple[int, int] | None:
+    """Return (index, remaining_seconds) for the proxy that will come off cooldown soonest."""
+    data = load() if data is None else data
+    proxies = data.get("proxies") or []
+    if not proxies:
+        return None
+    now = time.time()
+    best = None
+    for idx, p in enumerate(proxies):
+        rem = proxy_cooldown_remaining(p, data, now)
+        if best is None or rem < best[1]:
+            best = (idx, rem)
+    return best
 
 
 # ---------------------------------------------------------------- recipes
@@ -206,10 +264,15 @@ def remove_proxies(raws) -> int:
     gone = list(raws)
     data["proxies"] = [p for p in proxies if p not in gone]
     data["dead_proxies"] = [p for p in (data.get("dead_proxies") or []) if p not in gone]
+    data["proxy_cooldowns"] = {k: v for k, v in (data.get("proxy_cooldowns") or {}).items()
+                               if k in data["proxies"]}
     if active in data["proxies"]:
         data["active_proxy"] = data["proxies"].index(active)
+    elif data["proxies"] and active is not None:
+        # the selected proxy was removed: fall back to a remaining one, never silently to direct
+        nxt = next_available_proxy_index(None, data)
+        data["active_proxy"] = nxt if nxt is not None else 0
     else:
-        # the selected proxy was removed: fall back to the first remaining one, never silently to direct
-        data["active_proxy"] = 0 if data["proxies"] and active is not None else None
+        data["active_proxy"] = None
     save(data)
     return len(proxies) - len(data["proxies"])

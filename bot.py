@@ -34,6 +34,7 @@ ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 VERSION = "1.5"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
+PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(2 * 3600)) or 2 * 3600)
 MAX_STEPS = int(os.getenv("MAX_STEPS", "40") or 40)
 ANSWER_TIMEOUT = 600  # seconds the bot waits for a code / answer
 # Short-lived notices are deleted after this many seconds (0 = never). Sign up results always stay.
@@ -515,9 +516,25 @@ async def test_models(update, context):
 MAX_PROXY_BUTTONS = 12
 
 
+def fmt_cooldown(seconds: int) -> str:
+    """Human-readable remaining cooldown, e.g. '1h 45m' or '12m'."""
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    mins = (rem + 59) // 60
+    if mins == 60:
+        hours += 1
+        mins = 0
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{max(1, mins)}m" if seconds else "0m"
+
+
 async def show_proxy_menu(update, context, edit=False):
     s = store.load()
     proxies, active = s["proxies"], s["active_proxy"]
+    now = time.time()
     lines = ["🌐 <b>Proxy / IP</b>", ""]
     lines.append("Current connection: " + (f"Proxy {active + 1}" if active is not None and active < len(proxies)
                                             else "🏠 Direct (no proxy)"))
@@ -527,14 +544,20 @@ async def show_proxy_menu(update, context, edit=False):
     lines.append("")
     if proxies:
         for i, p in enumerate(proxies):
-            mark = "✅" if i == active else "▫️"
-            line = f"{mark} {i + 1}. <code>{esc(br.mask_proxy(p))}</code>"
+            rem = store.proxy_cooldown_remaining(p, s, now)
+            if rem > 0:
+                mark = "⏳"
+                cd_note = f" (cooldown {fmt_cooldown(rem)})"
+            else:
+                mark = "✅" if i == active else "▫️"
+                cd_note = ""
+            line = f"{mark} {i + 1}. <code>{esc(br.mask_proxy(p))}</code>{cd_note}"
             if sum(len(x) for x in lines) + len(line) > 3300:
                 lines.append(f"… and {len(proxies) - i} more")
                 break
             lines.append(line)
         lines.append("")
-        lines.append("✅ = active. Dead proxies are deleted automatically (every hour and before each sign up).")
+        lines.append("✅ = active, ⏳ = 2h cooldown. Dead proxies are deleted automatically (every hour and before each sign up).")
     else:
         lines.append("No proxies saved.")
     rows = []
@@ -618,8 +641,9 @@ async def proxy_maintenance(app: Application):
 async def pick_working_proxy(pw, progress):
     """Decide the connection for a sign up. Returns (raw, parsed, ip_info, removed_dead).
 
+    After a successful sign up, the used proxy enters a 2-hour cooldown and is skipped until ready.
     Auto Switch on: a proxy is always used when any are saved (even if none is selected);
-    dead ones are deleted and the next working one becomes active.
+    dead ones are deleted and the next working, non-cooldown one becomes active.
     Only connection failures count. A website refusing a sign up never triggers a switch.
     """
     s = store.load()
@@ -628,18 +652,39 @@ async def pick_working_proxy(pw, progress):
     auto = s.get("auto_switch")
     if not proxies or (not active and not auto):
         return None, None, None, []
+
+    now = time.time()
+    start = proxies.index(active) if active in proxies else 0
+    order = proxies[start:] + proxies[:start]
+    ready = [p for p in order if store.proxy_cooldown_remaining(p, s, now) == 0]
+
+    if not ready:
+        soonest = store.soonest_available_proxy(s)
+        if soonest:
+            idx, rem = soonest
+            raise RuntimeError(
+                f"All saved proxies are on 2-hour cooldown. Proxy {idx + 1} will be ready in "
+                f"{fmt_cooldown(rem)}. The sign up was not started on your direct connection."
+            )
+        raise RuntimeError("No proxies available. The sign up was not started on your direct connection.")
+
     if not auto:
+        cand = ready[0]
+        if cand != active:
+            await progress(
+                f"⏳ Proxy {proxies.index(active) + 1} is on cooldown — switching to proxy {proxies.index(cand) + 1}"
+            )
         try:
-            info = await br.check_ip(pw, br.parse_proxy(active))
-            return active, br.parse_proxy(active), info, []
+            info = await br.check_ip(pw, br.parse_proxy(cand))
+            store.set("active_proxy", store.get("proxies").index(cand))
+            return cand, br.parse_proxy(cand), info, []
         except Exception as e:  # noqa: BLE001
             raise RuntimeError("The selected proxy has no connection, so the sign up was not started on "
                                "your direct connection. Turn on Auto Switch or choose another proxy.") from e
-    start = proxies.index(active) if active in proxies else 0
-    order = proxies[start:] + proxies[:start]
+
     removed = []
-    for i, cand in enumerate(order):
-        if i:
+    for i, cand in enumerate(ready):
+        if i or cand != active:
             await progress(f"🔁 Trying proxy {proxies.index(cand) + 1} of {len(proxies)}")
         try:
             info = await br.check_ip(pw, br.parse_proxy(cand))
@@ -650,6 +695,15 @@ async def pick_working_proxy(pw, progress):
         store.set("active_proxy", store.get("proxies").index(cand))
         return cand, br.parse_proxy(cand), info, removed
     store.remove_proxies(removed)
+    s_after = store.load()
+    soonest = store.soonest_available_proxy(s_after)
+    if soonest and soonest[1] > 0:
+        idx, rem = soonest
+        raise RuntimeError(
+            f"No working ready proxy found (dead ones were removed). Remaining proxies are on cooldown — "
+            f"Proxy {idx + 1} will be ready in {fmt_cooldown(rem)}. "
+            "The sign up was not started on your direct connection."
+        )
     raise RuntimeError("None of the saved proxies has a connection (they were removed). "
                        "The sign up was not started on your direct connection.")
 
@@ -997,6 +1051,7 @@ async def run_job(app: Application, job: dict, su: dict):
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
         )
         result = await agent.run()
+        proxy_note = ""
         if result.ok:
             d = agent.data
             store.add_account({
@@ -1008,8 +1063,23 @@ async def run_job(app: Application, job: dict, su: dict):
                 "dob": d.get("dob", ""),
                 "created_at": time.strftime("%Y-%m-%d %H:%M"),
             })
+            if raw:
+                proxies_now = store.get("proxies") or []
+                used_num = (proxies_now.index(raw) + 1) if raw in proxies_now else None
+                store.set_proxy_cooldown(raw, PROXY_COOLDOWN_SECONDS)
+                next_idx = store.next_available_proxy_index(after_raw=raw)
+                cd_label = fmt_cooldown(PROXY_COOLDOWN_SECONDS)
+                if next_idx is not None:
+                    store.set("active_proxy", next_idx)
+                    if used_num is not None:
+                        proxy_note = f"\n🔁 Switched to Proxy {next_idx + 1} (Proxy {used_num} on {cd_label} cooldown)."
+                    else:
+                        proxy_note = f"\n🔁 Switched to Proxy {next_idx + 1}."
+                elif used_num is not None:
+                    proxy_note = f"\n⏳ Proxy {used_num} is on {cd_label} cooldown (all proxies currently cooling down)."
         head = "✅ <b>Sign Up Completed</b>" if result.ok else "❌ <b>Sign Up Not Completed</b>"
         caption = (f"{head}\n🔗 {esc(domain)}\n📧 {esc(su['email'])}\n💬 {esc(result.message)}"
+                   + proxy_note
                    + ("\n📚 Recipe saved. The next sign up on this site will be faster." if result.recipe_saved else "")
                    + ("\n<i>A saved recipe was used.</i>" if result.used_recipe else ""))
         kb = M([[B("🚀 New Sign Up", callback_data="su:new")], [B("◀️ Main Menu", callback_data="menu")]])
