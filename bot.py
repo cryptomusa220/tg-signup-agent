@@ -32,7 +32,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "2.1"
+VERSION = "2.2"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -102,10 +102,11 @@ def kb_main():
     return M([
         [B("🚀 New Sign Up", callback_data="su:new")],
         [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
+        [B("💳 Backup Cards", callback_data="card:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
-        [B("🌐 Proxy / IP", callback_data="proxy:menu"), B("📚 Recipes", callback_data="rec:menu")],
-        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📝 Site Guides", callback_data="guide:menu")],
-        [B("📊 Status", callback_data="status"), B("❓ Help", callback_data="help")],
+        [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
+        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
+        [B("❓ Help", callback_data="help")],
     ])
 
 
@@ -238,6 +239,7 @@ def status_text() -> str:
         f"🤖 Main model: <code>{esc(s['main_model']) or 'Not set'}</code>\n"
         f"🛟 Backup model: <code>{esc(s['backup_model']) or 'Not set'}</code>\n"
         f"🌐 Proxy: {esc(br.mask_proxy(proxy)) if proxy else 'Off (direct connection)'}\n"
+        f"💳 Cards: {sum(1 for c in store.list_cards(s) if store.card_cooldown_remaining(c, s) == 0)}/{len(store.list_cards(s))} ready (10d fail cooldown)\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
@@ -539,13 +541,16 @@ PROXIES_PER_PAGE = 10
 
 
 def fmt_cooldown(seconds: int) -> str:
-    """Human-readable remaining cooldown, e.g. '5h 42m' or '12m'."""
+    """Human-readable remaining cooldown, e.g. '9d 23h', '5h 42m', or '12m'."""
     seconds = max(0, int(seconds))
     hours, rem = divmod(seconds, 3600)
     mins = (rem + 59) // 60
     if mins == 60:
         hours += 1
         mins = 0
+    if hours >= 24:
+        days, rem_h = divmod(hours, 24)
+        return f"{days}d {rem_h}h" if rem_h else f"{days}d"
     if hours and mins:
         return f"{hours}h {mins}m"
     if hours:
@@ -1079,6 +1084,157 @@ def normalize_url(text: str) -> str | None:
     return text
 
 
+# ---------------------------------------------------------------- backup cards menu
+
+CARDS_ADD_PROMPT = (
+    "💳 <b>Add Backup Card(s)</b>\n"
+    "Send <b>one or multiple cards</b> at once in either format:\n\n"
+    "<b>Compact (one per line — best for multiple):</b>\n"
+    "<code>4111111111111111|08/28|123|10001\n"
+    "5200000000000002|11/27|456|90001</code>\n\n"
+    "<b>Or labeled (separate multiple cards with a blank line):</b>\n"
+    "<code>Card number: 4111111111111111\n"
+    "Expiry: 08/28\n"
+    "CVV: 123\n"
+    "ZIP code: 10001</code>\n\n"
+    "• Failed cards stay saved on a <b>10-day cooldown</b> and the bot auto-switches to the next ready card.\n"
+    "• Your message is deleted immediately after it is read."
+)
+
+
+def parse_cards_bulk(text: str) -> list[dict]:
+    """Parse one or multiple cards from compact (num|MM/YY|cvv|zip) or labeled blocks."""
+    out: list[dict] = []
+    labeled_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            labeled_lines.append("")
+            continue
+        if "|" in line and ":" not in line:
+            parts = [x.strip() for x in line.split("|")]
+            if len(parts) >= 3:
+                num = re.sub(r"\D", "", parts[0])
+                exp = parts[1]
+                cvv = re.sub(r"\D", "", parts[2])
+                zip_c = parts[3].strip() if len(parts) >= 4 else ""
+                if len(num) >= 12 and pf.parse_card_expiry(exp):
+                    c = {"card_number": num, "card_expiry": exp, "card_cvv": cvv}
+                    if zip_c:
+                        c["zip_code"] = zip_c
+                    out.append(c)
+                    continue
+        labeled_lines.append(raw_line)
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in labeled_lines:
+        s = line.strip()
+        if not s:
+            if cur:
+                blocks.append(cur)
+                cur = []
+            continue
+        if cur and re.match(r"^(card\s*number|card|cc|number)\s*[:：]", s, re.I):
+            blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    for blk in blocks:
+        fields, _ = parse_fields("\n".join(blk))
+        cf = {k: v for k, v in fields.items() if k in CARD_FIELDS}
+        if not cf.get("card_expiry") and cf.get("card_exp_month") and cf.get("card_exp_year"):
+            cf["card_expiry"] = f"{cf['card_exp_month']}/{cf['card_exp_year']}"
+        num = re.sub(r"\D", "", str(cf.get("card_number") or ""))
+        if len(num) >= 12:
+            if cf.get("card_expiry") and not pf.parse_card_expiry(cf["card_expiry"]):
+                continue
+            cf["card_number"] = num
+            out.append({k: v for k, v in cf.items() if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
+    return out
+
+
+async def show_cards_menu(update, context, edit=True):
+    s = store.load()
+    cards = store.list_cards(s)
+    now = time.time()
+    active_k = store.card_key(s.get("last_card") or {})
+    ready_cnt = sum(1 for c in cards if store.card_cooldown_remaining(c, s, now) == 0)
+    cd_cnt = len(cards) - ready_cnt
+    lines = [
+        "💳 <b>Backup Cards</b>",
+        f"Saved: <b>{len(cards)}</b> ({ready_cnt} ready, {cd_cnt} on 10-day cooldown)",
+        "<i>If a card fails on Confirm, it stays saved on a 10-day cooldown and the bot switches to the next ready card automatically.</i>",
+    ]
+    rows = []
+    if cards:
+        lines.append("")
+        for i, c in enumerate(cards):
+            ck = store.card_key(c)
+            rem = store.card_cooldown_remaining(ck, s, now)
+            bits = [pf.mask_card(c.get("card_number", ""))]
+            if c.get("card_expiry"):
+                bits.append(c["card_expiry"])
+            if c.get("zip_code"):
+                bits.append(f"ZIP {c['zip_code']}")
+            info = " · ".join(bits)
+            if rem > 0:
+                status = f"⏳ {fmt_cooldown(rem)}"
+                row = [
+                    B(f"🔓 Reset #{i + 1}", callback_data=f"card:clearcd:{i}"),
+                    B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}"),
+                ]
+            elif ck == active_k:
+                status = "✅ Active"
+                row = [B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}")]
+            else:
+                status = "🟢 Ready"
+                row = [
+                    B(f"✅ Use #{i + 1}", callback_data=f"card:use:{i}"),
+                    B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}"),
+                ]
+            lines.append(f"{i + 1}. <code>{esc(info)}</code> — {status}")
+            rows.append(row)
+    else:
+        lines.append("\nNo cards saved yet. Tap <b>Add Card(s)</b> to add your primary and backup cards.")
+    rows.append([B("➕ Add Card(s)", callback_data="card:add")])
+    rows.append([B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def handle_cards_add_text(update, context, text):
+    try:
+        await update.message.delete()
+    except BadRequest:
+        pass
+    cards = parse_cards_bulk(text)
+    if not cards:
+        await reply(
+            update,
+            "❌ No valid cards recognized. Use <code>4111111111111111|08/28|123|10001</code> (one per line) "
+            "or labeled <code>Card number / Expiry / CVV / ZIP code</code>.",
+            M([[B("◀️ Back to Cards", callback_data="card:menu")]]),
+            kind="prompt",
+        )
+        return
+    added, updated = 0, 0
+    for c in cards:
+        is_new, _ = store.add_card(c)
+        if is_new:
+            added += 1
+        else:
+            updated += 1
+    context.user_data["await"] = None
+    msg_parts = []
+    if added:
+        msg_parts.append(f"{added} added")
+    if updated:
+        msg_parts.append(f"{updated} updated")
+    await reply(update, f"✅ Cards saved ({', '.join(msg_parts)}).", kind="temp")
+    await show_cards_menu(update, context, edit=False)
+
+
 async def show_ready(update, context):
     su = context.user_data["su"]
     d = su["data"]
@@ -1090,7 +1246,11 @@ async def show_ready(update, context):
             bits.append(d["card_expiry"])
         if d.get("zip_code"):
             bits.append(f"ZIP {d['zip_code']}")
-        card_txt = ", ".join(bits)
+        backups = sum(
+            1 for c in store.list_cards()
+            if store.card_key(c) != store.card_key(d["card_number"]) and store.card_cooldown_remaining(c) == 0
+        )
+        card_txt = ", ".join(bits) + (f" (+{backups} backup{'s' if backups != 1 else ''})" if backups else "")
     text = ("🧾 <b>Ready to Start</b>\n"
             f"🔗 {esc(su['url'])}\n📧 {esc(su['email'])}\n"
             f"👤 Name: {esc(name) or 'Ask when needed'}\n"
@@ -1166,8 +1326,10 @@ async def handle_profile_text(update, context, text):
     store.set("last_profile", {k: v for k, v in su["data"].items() if k in ("first_name", "last_name", "name", "dob")})
     if any(k in su["data"] for k in CARD_FIELDS):
         pf.derive(su["data"])
-        store.set("last_card", {k: v for k, v in su["data"].items()
-                                if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
+        c_obj = {k: v for k, v in su["data"].items()
+                 if k in ("card_number", "card_expiry", "card_cvv", "zip_code")}
+        store.set("last_card", c_obj)
+        store.add_card(c_obj)
         if su["data"].get("referral_code"):
             store.set("last_referral", su["data"]["referral_code"])
             context.user_data["await"] = "su_notes"
@@ -1180,16 +1342,16 @@ async def handle_profile_text(update, context, text):
 
 async def ask_card(update, context):
     context.user_data["await"] = "su_card"
-    last = store.get("last_card") or {}
+    avail = store.get_available_card() or {}
     rows = []
-    if last.get("card_number"):
-        parts = [pf.mask_card(last["card_number"])]
-        if last.get("card_expiry"):
-            parts.append(last["card_expiry"])
-        if last.get("zip_code"):
-            parts.append(f"ZIP {last['zip_code']}")
+    if avail.get("card_number"):
+        parts = [pf.mask_card(avail["card_number"])]
+        if avail.get("card_expiry"):
+            parts.append(avail["card_expiry"])
+        if avail.get("zip_code"):
+            parts.append(f"ZIP {avail['zip_code']}")
         summary = ", ".join(parts)
-        rows.append([B(f"♻️ Use last card ({summary[:40]})", callback_data="su:card_last")])
+        rows.append([B(f"♻️ Use ready card ({summary[:38]})", callback_data="su:card_last")])
     rows.append([B("⏭ Skip", callback_data="su:card_skip")])
     await reply(update, CARD_PROMPT, M(rows), kind="prompt")
 
@@ -1217,8 +1379,10 @@ async def handle_card_text(update, context, text):
     su["data"].update(card_fields)
     pf.derive(su["data"])
     su["notes"] += notes
-    store.set("last_card", {k: v for k, v in su["data"].items()
-                            if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
+    c_obj = {k: v for k, v in su["data"].items()
+             if k in ("card_number", "card_expiry", "card_cvv", "zip_code")}
+    store.set("last_card", c_obj)
+    store.add_card(c_obj)
     await ask_referral(update, context)
 
 
@@ -1426,6 +1590,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         store.set("backup_model", "")
         await show_model_menu(update, context)
 
+    elif data == "card:menu":
+        await show_cards_menu(update, context, edit=True)
+    elif data == "card:add":
+        ud["await"] = "card_add"
+        await reply(update, CARDS_ADD_PROMPT, M([[B("◀️ Back to Cards", callback_data="card:menu")]]), kind="prompt")
+    elif data.startswith("card:use:"):
+        idx = int(data.split(":")[2])
+        cards = store.list_cards()
+        if 0 <= idx < len(cards):
+            store.set("last_card", cards[idx])
+        await show_cards_menu(update, context, edit=True)
+    elif data.startswith("card:clearcd:"):
+        idx = int(data.split(":")[2])
+        cards = store.list_cards()
+        if 0 <= idx < len(cards):
+            store.clear_card_cooldown(cards[idx])
+        await show_cards_menu(update, context, edit=True)
+    elif data.startswith("card:del:"):
+        idx = int(data.split(":")[2])
+        store.remove_card(idx)
+        await show_cards_menu(update, context, edit=True)
+
     elif data == "proxy:menu":
         await show_proxy_menu(update, context, edit=True)
     elif data == "proxy:add":
@@ -1530,7 +1716,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, "This sign up has expired. Please start again.", kb_main())
             return
         if data == "su:card_last":
-            ud["su"]["data"].update(store.get("last_card") or {})
+            ud["su"]["data"].update(store.get_available_card() or store.get("last_card") or {})
             pf.derive(ud["su"]["data"])
         await ask_referral(update, context)
     elif data in ("su:ref_last", "su:ref_skip"):
@@ -1586,6 +1772,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
         await handle_model_text(update, context, text, waiting.split("_")[1])
+    elif waiting == "card_add":
+        await handle_cards_add_text(update, context, text)
     elif waiting == "proxy":
         await handle_proxy_text(update, context, text)
     elif waiting == "guide":
@@ -1611,7 +1799,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if s_now.get("auto_saved_details"):
             d = ud["su"]["data"]
             d.update(s_now.get("last_profile") or {})
-            d.update(s_now.get("last_card") or {})
+            d.update(store.get_available_card(data=s_now) or {})
             last_ref = (s_now.get("last_referral") or "").strip()
             if last_ref:
                 d["referral_code"] = last_ref
