@@ -1,0 +1,120 @@
+"""Settings and recipes kept on disk in the data/ folder.
+
+Everything the bot needs to remember between restarts lives here:
+the Gemini API key, the chosen models, the proxy list and the saved recipes.
+"""
+import json
+import re
+import threading
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+RECIPES_DIR = DATA_DIR / "recipes"
+SHOTS_DIR = DATA_DIR / "screenshots"
+
+DEFAULTS = {
+    "gemini_api_key": "",
+    "main_model": "",
+    "backup_model": "",
+    "proxies": [],          # list of proxy strings exactly as the user typed them
+    "active_proxy": None,   # index into proxies, or None for home internet
+    "use_recipes": True,
+}
+
+_lock = threading.Lock()
+
+
+def _ensure_dirs():
+    for d in (DATA_DIR, RECIPES_DIR, SHOTS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def load() -> dict:
+    _ensure_dirs()
+    with _lock:
+        if SETTINGS_FILE.exists():
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                data = {}
+        else:
+            data = {}
+    merged = dict(DEFAULTS)
+    merged.update(data)
+    return merged
+
+
+def save(data: dict) -> None:
+    _ensure_dirs()
+    with _lock:
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_FILE)
+
+
+def get(key):
+    return load().get(key, DEFAULTS.get(key))
+
+
+def set(key, value) -> None:  # noqa: A001 (simple name on purpose)
+    data = load()
+    data[key] = value
+    save(data)
+
+
+# ---------------------------------------------------------------- proxies
+
+def active_proxy_string():
+    data = load()
+    idx = data.get("active_proxy")
+    proxies = data.get("proxies") or []
+    if idx is None or idx < 0 or idx >= len(proxies):
+        return None
+    return proxies[idx]
+
+
+# ---------------------------------------------------------------- recipes
+
+def _domain_file(domain: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9.\-]", "_", domain.lower())
+    return RECIPES_DIR / f"{safe}.json"
+
+
+def load_recipe(domain: str):
+    _ensure_dirs()
+    f = _domain_file(domain)
+    if not f.exists():
+        return None
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def save_recipe(domain: str, recipe: dict) -> None:
+    _ensure_dirs()
+    _domain_file(domain).write_text(
+        json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def list_recipes():
+    _ensure_dirs()
+    out = []
+    for f in sorted(RECIPES_DIR.glob("*.json")):
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+            out.append((r.get("domain", f.stem), len(r.get("steps", []))))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def delete_recipe(domain: str) -> bool:
+    f = _domain_file(domain)
+    if f.exists():
+        f.unlink()
+        return True
+    return False
