@@ -1155,6 +1155,7 @@ async def run_job(app: Application, job: dict, su: dict):
             url=su["url"], email=su["email"], data=su["data"], notes=" / ".join(su["notes"]),
             hint_image=su["hint"], proxy=proxy, headless=HEADLESS,
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
+            timezone_id=(info or {}).get("timezone") if proxy else None,
         )
         result = await agent.run()
         proxy_note = ""

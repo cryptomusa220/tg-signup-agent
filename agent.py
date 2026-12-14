@@ -154,10 +154,11 @@ class SignupJob:
     def __init__(self, pw, think: ThinkFn, ask: AskFn, progress: ProgressFn, *,
                  url: str, email: str, data: dict | None = None, notes: str = "",
                  hint_image: bytes | None = None, proxy: dict | None = None,
-                 headless: bool = True, use_recipes: bool = True, max_steps: int = 40):
+                 headless: bool = True, use_recipes: bool = True, max_steps: int = 40,
+                 timezone_id: str | None = None):
         self.pw, self.think, self.ask, self.progress = pw, think, ask, progress
         self.url, self.notes, self.hint = url, notes, hint_image
-        self.proxy, self.headless = proxy, headless
+        self.proxy, self.headless, self.timezone_id = proxy, headless, timezone_id
         self.use_recipes, self.max_steps = use_recipes, max_steps
         self.data = {"email": email}
         for k, v in (data or {}).items():
@@ -575,7 +576,7 @@ class SignupJob:
     async def run(self) -> Result:
         browser = await br.launch(self.pw, self.proxy, self.headless)
         try:
-            self.page = await br.new_page(browser)
+            self.page = await br.new_page(browser, timezone_id=self.timezone_id)
             self._track_new_tabs(self.page)
             await self.progress("🌐 Opening the site in a fresh browser")
             await br.open_url(self.page, self.url)

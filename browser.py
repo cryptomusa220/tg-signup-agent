@@ -59,19 +59,28 @@ def mask_proxy(raw: str) -> str:
 # ---------------------------------------------------------------- launch
 
 async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> Browser:
+    args = ["--disable-blink-features=AutomationControlled", "--no-first-run"]
+    if proxy:
+        # Prevent WebRTC from leaking the local/Wi-Fi IP outside the proxy.
+        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     kwargs = {
         "headless": headless,
-        "args": ["--disable-blink-features=AutomationControlled", "--no-first-run"],
+        "args": args,
     }
     if proxy:
         kwargs["proxy"] = proxy
     return await pw.chromium.launch(**kwargs)
 
 
-async def new_page(browser: Browser) -> Page:
-    ctx = await browser.new_context(
-        viewport=VIEWPORT, user_agent=USER_AGENT, locale="en-US"
-    )
+async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
+    ctx_kwargs = {"viewport": VIEWPORT, "user_agent": USER_AGENT, "locale": "en-US"}
+    if timezone_id:
+        ctx_kwargs["timezone_id"] = timezone_id
+    try:
+        ctx = await browser.new_context(**ctx_kwargs)
+    except Exception:  # noqa: BLE001 - fall back if a timezone ID is unrecognized
+        ctx_kwargs.pop("timezone_id", None)
+        ctx = await browser.new_context(**ctx_kwargs)
     page = await ctx.new_page()
     page.set_default_timeout(15000)
     return page
@@ -96,7 +105,7 @@ async def check_ip(pw: Playwright, proxy: dict | None, headless: bool = True,
                 if "query" in info:   # ip-api.com field names
                     info = {"ip": info.get("query"), "city": info.get("city"),
                             "region": info.get("regionName"), "country": info.get("country"),
-                            "org": info.get("isp")}
+                            "org": info.get("isp"), "timezone": info.get("timezone")}
                 return info
             except Exception:  # noqa: BLE001 - try the next service
                 continue
