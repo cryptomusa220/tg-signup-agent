@@ -80,7 +80,7 @@ DATA RULES
 - Never type personal data literally. Use placeholders: {{email}}, {{password}}, {{code}},
   {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}, {{card_number}}, {{card_expiry}} (MM/YY),
   {{card_expiry_full}} (MM/YYYY), {{card_exp_month}} (MM), {{card_exp_month_plain}} (M),
-  {{card_exp_year}} (YY), {{card_exp_year_full}} (YYYY), {{card_cvv}}, {{zip_code}}.
+  {{card_exp_year}} (YY), {{card_exp_year_full}} (YYYY), {{card_cvv}}, {{zip_code}}, {{referral_code}}.
 - Date of birth: {{dob_day}} (08), {{dob_day_plain}} (8), {{dob_month}} (08), {{dob_month_plain}} (8),
   {{dob_month_name}} (August), {{dob_month_short}} (Aug), {{dob_year}}, {{dob_iso}} (YYYY-MM-DD, for
   <input type=date>), {{dob}} (DD/MM/YYYY), {{dob_us}} (MM/DD/YYYY). Look at the options="..." of each
@@ -113,8 +113,17 @@ SITE RULES
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
 - CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
 - Email already registered: fail and say so.
-- done as soon as the account clearly exists (dashboard, welcome or onboarding screen). Optional
-  onboarding questions are not needed.
+- Referral / invite code redemption: IF referral_code is present in KNOWN DATA, do NOT return done on
+  the home page yet. After reaching the home page, complete these steps:
+  1. Click the 2-dot or 3-dot menu button at the BOTTOM-LEFT corner of the screen (never the top-left).
+  2. In the popup menu (showing items like Keyboard shortcuts, Download apps, Report an issue, Settings),
+     click "Settings".
+  3. Inside Settings, click "Redeem invite code".
+  4. Enter {{referral_code}} into the code field and click "Confirm".
+  5. Once the code is confirmed/redeemed, return done.
+- done as soon as the account clearly exists (dashboard, welcome or onboarding screen) — UNLESS
+  referral_code is in KNOWN DATA, in which case redeem {{referral_code}} first, then return done.
+  Optional onboarding questions are not needed.
 - Questions and reasons are short, professional English sentences.
 """
 

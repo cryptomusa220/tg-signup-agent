@@ -25,6 +25,7 @@ DEFAULTS = {
     "use_recipes": True,
     "last_profile": {},     # first/last name, date of birth from the previous sign up
     "last_card": {},        # credit card details for age confirmation from the previous sign up
+    "last_referral": "",    # referral / invite code from the previous sign up
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete

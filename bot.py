@@ -60,7 +60,7 @@ log = logging.getLogger("bot")
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 CARD_FIELDS = ("card_number", "card_expiry", "card_exp_month", "card_exp_year", "card_cvv", "zip_code")
-PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone") + CARD_FIELDS
+PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone", "referral_code") + CARD_FIELDS
 PROFILE_PROMPT = (
     "👤 <b>Profile Details</b>\n"
     "Most sites ask for these. Send them in this format:\n\n"
@@ -82,6 +82,11 @@ CARD_PROMPT = (
     "• Expiry format: <b>MM/YY</b> (or MM/YYYY)\n"
     "• Tap <b>Skip</b> if not needed.\n"
     "• Your message is deleted immediately after it is read."
+)
+REFERRAL_PROMPT = (
+    "🎁 <b>Referral / Invite Code (Optional)</b>\n"
+    "Send the referral / invite code to redeem after sign up (just the code, e.g. <code>ABC123</code>).\n\n"
+    "• Tap <b>Skip</b> if not needed."
 )
 
 
@@ -934,6 +939,7 @@ async def show_ready(update, context):
             f"🎂 Date of birth: {esc(d.get('dob')) or 'Ask when needed'}\n"
             f"🔐 Password: {'Provided' if d.get('password') else 'Ask when needed'}\n"
             f"💳 Card: {esc(card_txt)}\n"
+            f"🎁 Referral code: {esc(d.get('referral_code')) or 'Skip (none)'}\n"
             f"📝 Instructions: {esc(' / '.join(su['notes'])) or 'None'}\n"
             f"🖼 Reference screenshot: {'Attached' if su['hint'] else 'None'}\n\n"
             "Optionally send extra instructions or a reference screenshot now, then tap Start.")
@@ -1004,8 +1010,12 @@ async def handle_profile_text(update, context, text):
         pf.derive(su["data"])
         store.set("last_card", {k: v for k, v in su["data"].items()
                                 if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
-        context.user_data["await"] = "su_notes"
-        await show_ready(update, context)
+        if su["data"].get("referral_code"):
+            store.set("last_referral", su["data"]["referral_code"])
+            context.user_data["await"] = "su_notes"
+            await show_ready(update, context)
+        else:
+            await ask_referral(update, context)
     else:
         await ask_card(update, context)
 
@@ -1051,6 +1061,29 @@ async def handle_card_text(update, context, text):
     su["notes"] += notes
     store.set("last_card", {k: v for k, v in su["data"].items()
                             if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
+    await ask_referral(update, context)
+
+
+async def ask_referral(update, context):
+    context.user_data["await"] = "su_referral"
+    last_ref = (store.get("last_referral") or "").strip()
+    rows = []
+    if last_ref:
+        rows.append([B(f"♻️ Use last code ({last_ref[:30]})", callback_data="su:ref_last")])
+    rows.append([B("⏭ Skip", callback_data="su:ref_skip")])
+    await reply(update, REFERRAL_PROMPT, M(rows), kind="prompt")
+
+
+async def handle_referral_text(update, context, text):
+    su = context.user_data["su"]
+    fields, notes = parse_fields(text)
+    code = (fields.get("referral_code") or text.strip()).strip()
+    if not code:
+        await reply(update, "❌ Please send a valid referral code, or tap Skip.",
+                    M([[B("⏭ Skip", callback_data="su:ref_skip")]]), kind="prompt")
+        return
+    su["data"]["referral_code"] = code
+    store.set("last_referral", code)
     context.user_data["await"] = "su_notes"
     await show_ready(update, context)
 
@@ -1316,6 +1349,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data == "su:card_last":
             ud["su"]["data"].update(store.get("last_card") or {})
             pf.derive(ud["su"]["data"])
+        await ask_referral(update, context)
+    elif data in ("su:ref_last", "su:ref_skip"):
+        if "su" not in ud:
+            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            return
+        if data == "su:ref_last":
+            last_ref = (store.get("last_referral") or "").strip()
+            if last_ref:
+                ud["su"]["data"]["referral_code"] = last_ref
         ud["await"] = "su_notes"
         await show_ready(update, context)
     elif data == "su:start":
@@ -1386,6 +1428,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_profile_text(update, context, text)
     elif waiting == "su_card":
         await handle_card_text(update, context, text)
+    elif waiting == "su_referral":
+        await handle_referral_text(update, context, text)
     elif waiting == "su_notes":
         parse_notes(ud["su"], text)
         if any(k in pf.SECRET_KEYS for k in ud["su"]["data"]):

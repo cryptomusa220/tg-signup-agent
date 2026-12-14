@@ -21,6 +21,8 @@ ALIASES = {
     "exp_year": "card_exp_year", "expiry_year": "card_exp_year", "year": "card_exp_year",
     "cvv": "card_cvv", "cvc": "card_cvv", "cvv2": "card_cvv", "card_code": "card_cvv",
     "zip": "zip_code", "zipcode": "zip_code", "postal": "zip_code", "postal_code": "zip_code", "postcode": "zip_code",
+    "referral": "referral_code", "ref": "referral_code", "ref_code": "referral_code",
+    "invite": "referral_code", "invite_code": "referral_code", "redeem_code": "referral_code",
 }
 
 # Keys whose values are never shown to the AI or echoed in chat.
@@ -45,6 +47,7 @@ EXAMPLES = {
     "card_expiry": "Format: MM/YY (example: 08/28)",
     "card_cvv": "Example: 123",
     "zip_code": "Example: 10001",
+    "referral_code": "Example: ABC123XYZ",
 }
 
 QUESTIONS = {
@@ -62,6 +65,7 @@ QUESTIONS = {
     "card_expiry": "Please send the card expiry date (MM/YY).",
     "card_cvv": "Please send the card CVV.",
     "zip_code": "Please send the billing ZIP / postal code.",
+    "referral_code": "Please send the referral / invite code to redeem.",
 }
 
 
