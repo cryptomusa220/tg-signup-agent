@@ -69,23 +69,23 @@ _NOT_FOR_AGENT = (
 
 
 def describe_model(m: dict) -> tuple[bool, str]:
-    """(usable_for_this_bot, Bangla note about when to use it)."""
+    """(usable_for_this_bot, short note about when to use it)."""
     name = short_name(m.get("name", "")).lower()
     methods = m.get("supportedGenerationMethods") or []
     if "generateContent" not in methods or any(t in name for t in _NOT_FOR_AGENT):
-        return False, "এই কাজে চলবে না (ছবি/ভয়েস/এমবেডিং মডেল)"
+        return False, "Not suitable (image, audio or embedding model)"
     if name.startswith("gemma"):
-        return False, "ওপেন মডেল, স্ক্রিনশট বোঝায় দুর্বল; না নেওয়াই ভালো"
+        return False, "Open model with weak screenshot understanding. Not recommended"
     if "flash-lite" in name:
-        note = "দ্রুত, ফ্রি লিমিট বেশি। সহজ সাইন আপ পেজে বা ব্যাকআপ হিসেবে ভালো"
+        note = "Fastest, highest free limits. Good for simple sites or as backup"
     elif "flash" in name:
-        note = "গতি আর বুদ্ধির ভারসাম্য। মূল মডেল হিসেবে সেরা"
+        note = "Balanced speed and accuracy. Recommended as main model"
     elif "pro" in name:
-        note = "সবচেয়ে বুদ্ধিমান, তবে ধীর আর ফ্রি লিমিট কম। কঠিন সাইটে কাজে লাগে"
+        note = "Most capable, but slower with lower free limits. For complex sites"
     else:
-        note = "সাধারণ মডেল, টেস্ট করে দেখুন"
+        note = "General model. Test before use"
     if "preview" in name or "exp" in name:
-        note += " (প্রিভিউ: যেকোনো সময় বন্ধ হতে পারে)"
+        note += " (preview: may be discontinued at any time)"
     return True, note
 
 

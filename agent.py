@@ -27,30 +27,30 @@ SECRET_KEYS = {"password", "code", "otp", "pin", "link"}
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 
 QUESTIONS = {
-    "password": "এই সাইটের জন্য একটা পাসওয়ার্ড লিখে পাঠান।",
-    "code": "ইমেইলে আসা ভেরিফিকেশন কোডটা পাঠান।",
-    "otp": "আসা OTP কোডটা পাঠান।",
-    "link": "ইমেইলে আসা ভেরিফিকেশন লিংকটা কপি করে পাঠান।",
-    "name": "অ্যাকাউন্টে কী নাম দেব?",
-    "first_name": "প্রথম নাম (First name) কী দেব?",
-    "last_name": "শেষ নাম (Last name) কী দেব?",
-    "username": "কোন ইউজারনেম দেব?",
-    "phone": "ফোন নম্বর দিন (দেশের কোডসহ)।",
+    "password": "Please send the password to use for this site.",
+    "code": "Please send the verification code from your email.",
+    "otp": "Please send the OTP code you received.",
+    "link": "Please copy and send the verification link from your email.",
+    "name": "Which name should be used for the account?",
+    "first_name": "Please send the first name.",
+    "last_name": "Please send the last name.",
+    "username": "Please send the username to use.",
+    "phone": "Please send the phone number, including the country code.",
 }
 
-BN_ACTION = {
-    "click": "ক্লিক করছি",
-    "fill": "লিখছি",
-    "type": "টাইপ করছি",
-    "select": "বেছে নিচ্ছি",
-    "check": "টিক দিচ্ছি",
-    "press": "কী চাপছি",
-    "scroll": "নিচে স্ক্রল করছি",
-    "goto": "লিংকে যাচ্ছি",
-    "wait": "অপেক্ষা করছি",
-    "ask_user": "আপনার কাছে জানতে চাইছি",
-    "done": "শেষ হয়েছে কিনা দেখছি",
-    "fail": "থামছি",
+ACTION_LABEL = {
+    "click": "Clicking",
+    "fill": "Entering text",
+    "type": "Typing",
+    "select": "Selecting",
+    "check": "Ticking",
+    "press": "Pressing key",
+    "scroll": "Scrolling down",
+    "goto": "Opening link",
+    "wait": "Waiting",
+    "ask_user": "Requesting input",
+    "done": "Verifying completion",
+    "fail": "Stopping",
 }
 
 SYSTEM = """You are a careful browser agent. Your only job: create a new account (sign up) on the
@@ -66,8 +66,8 @@ visible interactive elements, and a screenshot. Choose exactly ONE next action a
  "value": "<text for fill/type/select, key name for press e.g. Enter, url for goto>",
  "seconds": <for wait>,
  "key": "<for ask_user: short lowercase data key, e.g. code, password, name, link, phone>",
- "question": "<for ask_user: the question for the user, in Bengali>",
- "reason": "<for done/fail: short message for the user, in Bengali>"}
+ "question": "<for ask_user: a short, polite question for the user, in English>",
+ "reason": "<for done/fail: one short professional sentence for the user, in English>"}
 
 Rules:
 - Never type the user's personal data literally. Use placeholders: {{email}}, {{password}},
@@ -128,7 +128,7 @@ class SignupJob:
         for key in PLACEHOLDER.findall(template):
             k = key.lower()
             if k not in self.data:
-                q = QUESTIONS.get(k, f"'{k}' ঘরে কী লিখব?")
+                q = QUESTIONS.get(k, f"What should be entered for '{k}'?")
                 self.data[k] = (await self.ask(q, k in SECRET_KEYS)).strip()
         return PLACEHOLDER.sub(lambda m: self.data[m.group(1).lower()], template)
 
@@ -147,7 +147,7 @@ class SignupJob:
 
     async def _replay(self, recipe: dict) -> bool:
         steps = recipe.get("steps", [])
-        await self.progress(f"📚 সেভ করা রেসিপি পাওয়া গেছে ({len(steps)} ধাপ), AI ছাড়াই চালাচ্ছি")
+        await self.progress(f"📚 Saved recipe found ({len(steps)} steps). Running it without AI.")
         misses = 0
         for i, st in enumerate(steps, 1):
             a = st["action"]
@@ -157,7 +157,7 @@ class SignupJob:
                     if key not in self.data:
                         self.data[key] = (await self.ask(st["question"], key in SECRET_KEYS)).strip()
                 elif a in ELEMENT_ACTIONS:
-                    await self.progress(f"📚 রেসিপি ধাপ {i}/{len(steps)}: {st.get('desc', a)}")
+                    await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
                     loc = await br.resolve(self.page, st["locator"])
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
                 else:
@@ -174,7 +174,7 @@ class SignupJob:
                     misses += 1
                     self.history.append(f"(recipe) skipped missing click '{st.get('desc', '')}'")
                     continue
-                await self.progress(f"⚠️ রেসিপির {i} নম্বর ধাপ মেলেনি, এবার AI দিয়ে চালাচ্ছি")
+                await self.progress(f"⚠️ Recipe step {i} did not match. Continuing with AI.")
                 self.history.append(f"(recipe step {i} failed: {str(e)[:120]}; continue with AI)")
                 return False
         return True
@@ -217,17 +217,17 @@ class SignupJob:
             if el:
                 what = el.get("text") or el.get("label") or el.get("placeholder") or el.get("aria") \
                     or el.get("name") or el.get("type") or el["tag"]
-            await self.progress(f"🤖 ধাপ {step}: {BN_ACTION.get(action, action)}"
+            await self.progress(f"🤖 Step {step}: {ACTION_LABEL.get(action, action)}"
                                 + (f" ({what[:40]})" if what else ""))
 
             if action == "done":
-                return await self._finish(True, decision.get("reason") or "অ্যাকাউন্ট খোলা হয়েছে।")
+                return await self._finish(True, decision.get("reason") or "Account created.")
             if action == "fail":
-                return await self._finish(False, decision.get("reason") or "AI কাজটা শেষ করতে পারেনি।")
+                return await self._finish(False, decision.get("reason") or "The AI could not complete the sign up.")
 
             if action == "ask_user":
                 key = re.sub(r"[^a-z0-9_]", "_", str(decision.get("key") or "answer").lower())
-                question = decision.get("question") or QUESTIONS.get(key, "উত্তর দিন:")
+                question = decision.get("question") or QUESTIONS.get(key, "Please reply:")
                 self.data[key] = (await self.ask(question, key in SECRET_KEYS)).strip()
                 self.steps.append({"action": "ask_user", "key": key, "question": question})
                 self.history.append(f"{step}. ask_user key={key} -> user answered")
@@ -263,8 +263,8 @@ class SignupJob:
                 errors_in_row += 1
                 self.history.append(f"{step}. {action} [{el_id}] value='{template}' -> ERROR {str(e)[:150]}")
                 if errors_in_row >= 4:
-                    return await self._finish(False, "পরপর কয়েকবার কাজ আটকে গেছে, তাই থামলাম।")
-        return await self._finish(False, f"{self.max_steps} ধাপেও শেষ হয়নি, তাই থামলাম।")
+                    return await self._finish(False, "Stopped after several consecutive failed actions.")
+        return await self._finish(False, f"Stopped: not finished within {self.max_steps} steps.")
 
     async def _finish(self, ok: bool, message: str) -> Result:
         shot = await self._shot()
@@ -287,7 +287,7 @@ class SignupJob:
         try:
             self.page = await br.new_page(browser)
             self._track_new_tabs(self.page)
-            await self.progress("🌐 নতুন ফাঁকা ব্রাউজারে সাইট খুলছি")
+            await self.progress("🌐 Opening the site in a fresh browser")
             await br.open_url(self.page, self.url)
 
             used_recipe = False
@@ -303,8 +303,8 @@ class SignupJob:
             raise
         except Exception as e:  # noqa: BLE001
             shot = await self._shot() if self.page else None
-            first_line = (str(e).strip().splitlines() or ["অজানা সমস্যা"])[0]
-            return Result(False, f"সমস্যা হয়েছে: {first_line[:300]}", shot)
+            first_line = (str(e).strip().splitlines() or ["Unknown error"])[0]
+            return Result(False, f"Error: {first_line[:300]}", shot)
         finally:
             try:
                 await browser.close()

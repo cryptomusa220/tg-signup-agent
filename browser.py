@@ -24,7 +24,7 @@ def parse_proxy(raw: str) -> dict:
     """Accepts scheme://user:pass@host:port, host:port, or host:port:user:pass."""
     raw = raw.strip()
     if not raw:
-        raise ValueError("ফাঁকা প্রক্সি")
+        raise ValueError("Empty proxy")
     if "://" not in raw:
         parts = raw.split(":")
         if len(parts) == 2:
@@ -32,16 +32,16 @@ def parse_proxy(raw: str) -> dict:
         elif len(parts) == 4:
             raw = f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
         else:
-            raise ValueError("ফরম্যাট বোঝা যায়নি")
+            raise ValueError("Unrecognized format")
     u = urlsplit(raw)
     if u.scheme not in ("http", "https", "socks5", "socks4"):
-        raise ValueError("শুধু http, https, socks5 বা socks4 চলবে")
+        raise ValueError("Only http, https, socks5 and socks4 are supported")
     if not u.hostname or not u.port:
-        raise ValueError("host আর port দুটোই লাগবে")
+        raise ValueError("Both host and port are required")
     proxy = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
     if u.username:
         if u.scheme.startswith("socks"):
-            raise ValueError("Chrome পাসওয়ার্ডসহ SOCKS প্রক্সি চালাতে পারে না; http প্রক্সি দিন")
+            raise ValueError("Chrome does not support SOCKS proxies with a username/password. Use an HTTP proxy instead")
         proxy["username"] = u.username
         proxy["password"] = u.password or ""
     return proxy
@@ -90,7 +90,7 @@ async def check_ip(pw: Playwright, proxy: dict | None, headless: bool = True) ->
                     return json.loads(await page.inner_text("body"))
             except Exception:  # noqa: BLE001 - try the next service
                 continue
-        raise RuntimeError("IP চেক করার সাইট খোলা যায়নি")
+        raise RuntimeError("Could not reach the IP lookup service")
     finally:
         await browser.close()
 
@@ -243,7 +243,7 @@ async def open_url(page: Page, url: str):
         await page.goto(url, wait_until="commit", timeout=60000)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
-            "সাইট ৬০ সেকেন্ডেও সাড়া দেয়নি। লিংক ঠিক আছে কিনা, ইন্টারনেট বা প্রক্সি চলছে কিনা দেখুন।"
+            "The site did not respond within 60 seconds. Check the link, your internet connection and the proxy."
         ) from e
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=30000)

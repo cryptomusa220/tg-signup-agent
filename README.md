@@ -1,75 +1,80 @@
-# টেলিগ্রাম সাইন আপ এজেন্ট
+# Telegram Sign Up Agent
 
-ফোনের টেলিগ্রাম থেকে যেকোনো সাইটের লিংক আর ইমেইল পাঠালে, পিসিতে লুকানো একটা ফাঁকা ব্রাউজার খুলে Gemini AI নিজে পেজ দেখে সাইন আপ করে। কোড লাগলে টেলিগ্রামে জিজ্ঞেস করে, শেষে স্ক্রিনশট পাঠায়।
+Send a website link and an email address to your Telegram bot. A hidden, fresh browser on your PC opens the site, and Gemini AI reads each page and completes the sign up. When a verification code is needed, the bot asks you for it in Telegram and sends a screenshot when finished.
 
-পুরো পরিকল্পনা আর ভেতরের গঠন: [PLAN.md](PLAN.md)
-
----
-
-## পিসিতে সেটআপ (একবারই করতে হবে)
-
-### ১. Python ইনস্টল
-1. python.org/downloads থেকে **Python 3.12** নামান।
-2. ইনস্টলের প্রথম পেজেই নিচের **"Add python.exe to PATH"** টিক দিন, তারপর Install Now।
-
-### ২. বটের ফাইল নামান
-**সহজ উপায় (git লাগে না):**
-1. GitHub-এ এই রিপো খুলুন, সবুজ **Code** বাটন, তারপর **Download ZIP**।
-2. ZIP টা যেকোনো জায়গায় Extract করুন, যেমন `C:\signup-bot`।
-   (ফোল্ডারের নামে বাংলা অক্ষর না থাকাই ভালো।)
-
-**git জানা থাকলে:** `git clone https://github.com/cryptomusa220/tg-signup-agent C:\signup-bot`
-(রিপো Private, তাই GitHub লগইন চাইবে।)
-
-### ৩. টেলিগ্রাম বট বানান
-1. টেলিগ্রামে **@BotFather** খুলুন, `/newbot` পাঠান, নাম দিন।
-2. যে টোকেন দেবে (যেমন `123456:ABC...`) সেটা কপি করে রাখুন।
-
-### ৪. setup.bat চালান
-1. ফোল্ডারে **setup.bat** ডাবল ক্লিক করুন। প্রথমবার কয়েক মিনিট লাগবে (প্যাকেজ আর ব্রাউজার নামবে)।
-2. শেষে Notepad-এ `.env` ফাইল খুলবে। সেখানে লিখুন:
-   ```
-   BOT_TOKEN=আপনার_টোকেন
-   ```
-   সেভ করে বন্ধ করুন।
-
-### ৫. আপনার টেলিগ্রাম আইডি বসান
-1. **start.bat** ডাবল ক্লিক করুন (একটা কালো উইন্ডো খুলবে, খোলা রাখুন)।
-2. ফোন থেকে বটে `/start` পাঠান। বট আপনার আইডি জানাবে।
-3. কালো উইন্ডো বন্ধ করুন। `.env` ফাইলে লিখুন:
-   ```
-   ALLOWED_USER_IDS=আপনার_আইডি
-   ```
-   এখন থেকে শুধু আপনিই বট ব্যবহার করতে পারবেন।
-
-### ৬. লুকিয়ে চালু আর অটো স্টার্ট
-- **autostart_on.bat** একবার চালান। বট এখনই লুকিয়ে চালু হবে, আর পিসি অন হলে প্রতিবার নিজে চালু হবে। টেলিগ্রামে "🟢 বট চালু হয়েছে" আসবে।
-- বন্ধ করতে: **stop.bat**
-- অটো স্টার্ট বাদ দিতে: **autostart_off.bat**
-- সমস্যা হলে লগ দেখুন: `data\bot.log`
+Architecture and design decisions: [PLAN.md](PLAN.md)
 
 ---
 
-## টেলিগ্রাম থেকে প্রথম কাজ
-1. `/menu` পাঠান।
-2. **🔑 Gemini API key**: aistudio.google.com/apikey থেকে key এনে পাঠান। বট মেসেজটা মুছে দেবে।
-3. **🤖 মডেল, তারপর 📋 মডেলের তালিকা**: যে মডেলের 📋 বাটনে চাপবেন, নাম কপি হবে। তারপর **⭐ মূল মডেল সেট** চেপে পেস্ট করুন। চাইলে **🛟 ব্যাকআপ** মডেলও দিন।
-4. **🚀 নতুন সাইন আপ**: লিংক, ইমেইল, দরকার হলে নির্দেশনা বা স্ক্রিনশট, তারপর ▶️ শুরু।
+## Installation (Windows, one time)
 
-নির্দেশনায় আগে থেকে তথ্য দিতে চাইলে আলাদা লাইনে:
+### 1. Requirements
+- **Python 3.12** from python.org. During installation, tick **"Add python.exe to PATH"**.
+- **Git for Windows**. In Command Prompt: `winget install --id Git.Git -e --source winget`
+  (Close and reopen Command Prompt after installing.)
+
+### 2. Download the bot
+Open **Command Prompt** and run:
+```
+cd C:\
+git clone https://github.com/cryptomusa220/tg-signup-agent signup-bot
+cd signup-bot
+setup.bat
+```
+`setup.bat` creates a virtual environment, installs the packages and downloads Chromium. When it finishes, the `.env` file opens in Notepad.
+
+### 3. Create the Telegram bot
+1. In Telegram, open **@BotFather**, send `/newbot` and follow the steps.
+2. Copy the token and paste it into `.env`:
+   ```
+   BOT_TOKEN=123456:ABC...
+   ```
+
+### 4. Authorize your account
+1. Run `start.bat` and send `/start` to your bot. It replies with your Telegram ID.
+2. Add it to `.env`, then restart the bot:
+   ```
+   ALLOWED_USER_IDS=123456789
+   ```
+   Only the IDs listed here can use the bot.
+
+### 5. Run in the background
+| Script | Purpose |
+|---|---|
+| `start.bat` | Run in a visible window (for testing) |
+| `autostart_on.bat` | Start hidden now and on every Windows start |
+| `autostart_off.bat` | Remove the auto start |
+| `stop.bat` | Stop the bot |
+
+Logs are written to `data\bot.log`.
+
+---
+
+## First use in Telegram
+1. Send `/menu`.
+2. **🔑 Gemini API Key**: send your key (free at aistudio.google.com/apikey). The message is deleted after saving.
+3. **🤖 Models → 📋 Model List**: tap 📋 next to a model to copy its name, then tap **⭐ Set Main Model** and paste it. Optionally set a **🛟 Backup** model, used automatically when the main model hits its rate limit.
+4. **🚀 New Sign Up**: send the link and email, optionally add instructions or a reference screenshot, then tap **▶️ Start**.
+
+Pre-filled details can be added to the instructions, one per line:
 ```
 password: MyPass123
-name: Rahim Uddin
+name: John Smith
 ```
 
-## প্রক্সি
-**🌐 প্রক্সি / IP** মেনু থেকে প্রক্সি যোগ, টেস্ট, চালু, বন্ধ সব করা যায়। চালু থাকা প্রক্সি কাজ না করলে বট বাসার আইপি দিয়ে চালায় না, থেমে জানায়।
-ফরম্যাট: `http://user:pass@1.2.3.4:8080`, `1.2.3.4:8080:user:pass`, `1.2.3.4:8080`, `socks5://1.2.3.4:1080` (SOCKS শুধু পাসওয়ার্ড ছাড়া)।
+## Proxies
+Use **🌐 Proxy / IP** to add, test, activate and remove proxies. If the active proxy fails, the bot does not fall back to your direct connection; it stops and reports the problem.
 
-## নতুন ভার্সন এলে
-ZIP আবার নামিয়ে পুরোনো ফোল্ডারের ফাইলগুলো বদলে দিন, কিন্তু **`.env` ফাইল আর `data` ফোল্ডার রেখে দিন** (এগুলোতে আপনার সেটিং আর রেসিপি আছে)। তারপর stop.bat, setup.bat, autostart_on.bat।
+Supported formats: `http://user:pass@1.2.3.4:8080`, `1.2.3.4:8080:user:pass`, `1.2.3.4:8080`, `socks5://1.2.3.4:1080` (SOCKS without authentication only).
 
-## যা পারে না
-- CAPTCHA বা "আপনি মানুষ কিনা" যাচাই: বট থেমে স্ক্রিনশট পাঠায়, পার হওয়ার চেষ্টা করে না।
-- শুধু Google/Apple দিয়ে লগইন হয় এমন সাইট।
-- পেজের ভেতরে অন্য সাইটের ফ্রেমে (iframe) থাকা ফর্ম।
+## Updating
+```
+cd C:\signup-bot
+git pull
+```
+Your `.env` file and `data` folder (settings and recipes) are never touched by updates. Restart the bot afterwards (`stop.bat`, then `autostart_on.bat` or `start.bat`).
+
+## Limitations
+- CAPTCHA or human verification: the bot stops and sends a screenshot. It does not attempt to solve or bypass them.
+- Sites that only allow Google/Apple sign in.
+- Forms embedded from another site inside an iframe.

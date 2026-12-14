@@ -1,57 +1,56 @@
-# পরিকল্পনা ও গঠন
+# Design and Architecture
 
-## লক্ষ্য
-ব্যস্ত অবস্থায় ব্রাউজারে না ঢুকে, শুধু ফোনের টেলিগ্রাম থেকে যেকোনো সাইটে অ্যাকাউন্ট খোলা। প্রতিটা সাইটের জন্য আলাদা কোড না লিখে AI নিজে পেজ বুঝে কাজ করবে।
+## Goal
+Create accounts on any website from a phone, through Telegram, without opening a browser. Instead of writing custom code for each site, an AI model reads each page and decides what to do.
 
-## সিদ্ধান্তগুলো
-| বিষয় | সিদ্ধান্ত |
+## Key decisions
+| Area | Decision |
 |---|---|
-| কোথায় চলবে | প্রথমে নিজের Windows পিসিতে টেস্ট। পরে চাইলে VPS বা Railway (কোড একই, শুধু `.env` বদলাবে) |
-| ব্রাউজার | Playwright-এর Chromium, লুকানো (headless)। প্রতিটা সাইন আপে নতুন ফাঁকা প্রোফাইল, কাজ শেষে বন্ধ |
-| AI | Gemini API। মূল মডেল + ব্যাকআপ মডেল, দুটোই টেলিগ্রাম মেনু থেকে বেছে নেওয়া যায় |
-| আইপি | স্বাভাবিকভাবে বাসার ইন্টারনেট। মেনু থেকে প্রক্সি যোগ/টেস্ট/চালু/বন্ধ |
-| নিরাপত্তা | শুধু `ALLOWED_USER_IDS`-এর আইডি বট চালাতে পারে। API key, প্রক্সি, পাসওয়ার্ড, কোডের মেসেজ বট নিজে মুছে দেয় |
-| CAPTCHA | পার হওয়ার চেষ্টা করে না। থেমে স্ক্রিনশট পাঠায় |
+| Hosting | Windows PC first. Later a VPS or Railway; the code is the same, only `.env` changes |
+| Browser | Playwright Chromium, headless. A fresh, empty profile for every sign up, closed when finished |
+| AI | Gemini API, with a main and a backup model selectable from the Telegram menu |
+| Network | Direct connection by default. Proxies can be added, tested, activated and disabled from the menu |
+| Security | Only IDs in `ALLOWED_USER_IDS` can use the bot. Messages containing API keys, proxies, passwords and codes are deleted by the bot |
+| CAPTCHA | Never solved or bypassed. The bot stops and sends a screenshot |
 
-## কীভাবে কাজ করে
+## How it works
 ```
-ফোন (টেলিগ্রাম) ⇄ টেলিগ্রাম সার্ভার ⇄ পিসির bot.py
-                                          │
-                                          ├─ agent.py: AI লুপ
-                                          │     পেজ দেখো → Gemini-কে জিজ্ঞেস → একটা কাজ → আবার
-                                          ├─ browser.py: Chromium চালানো (প্রক্সিসহ বা ছাড়া)
-                                          └─ gemini.py: মডেলের তালিকা, JSON উত্তর
+Phone (Telegram) <-> Telegram servers <-> bot.py on the PC
+                                             |
+                                             +- agent.py   AI loop: observe page -> ask Gemini -> act -> repeat
+                                             +- browser.py Chromium control (with or without proxy)
+                                             +- gemini.py  model list, JSON responses
 ```
 
-1. বট টেলিগ্রাম সার্ভারকে বারবার নতুন মেসেজের খোঁজ নেয় (long polling), তাই পাবলিক আইপি লাগে না।
-2. সাইন আপ শুরু হলে নতুন Chromium খোলে, লিংকে যায়।
-3. প্রতিটা ধাপে পেজের দেখা যাওয়া সব ঘর আর বাটনের নম্বরসহ তালিকা, পেজের লেখা আর একটা স্ক্রিনশট Gemini-কে পাঠায়।
-4. Gemini একটা কাজ বলে, যেমন `{"action": "fill", "id": 4, "value": "{{email}}"}`। আসল ইমেইল, পাসওয়ার্ড, কোড কখনো AI লেখে না, শুধু `{{...}}` জায়গা রাখে। প্রোগ্রাম সেগুলো বসায়, অজানা হলে টেলিগ্রামে জিজ্ঞেস করে।
-5. ইমেইলে কোড এলে AI `ask_user` বলে, বট আপনাকে জিজ্ঞেস করে, আপনি কোড পাঠালে সেখান থেকেই চলে।
-6. অ্যাকাউন্ট খোলা হলে `done`, স্ক্রিনশট আপনার কাছে যায়।
+1. The bot long-polls Telegram for new messages, so no public IP or open port is needed.
+2. A sign up launches a new Chromium instance and opens the link.
+3. On each step, the visible interactive elements (numbered), a page text excerpt and a screenshot are sent to Gemini.
+4. Gemini returns one action, e.g. `{"action": "fill", "id": 4, "value": "{{email}}"}`. The AI never writes the real email, password or code; it uses `{{...}}` placeholders that the program fills in, asking the user in Telegram when a value is unknown.
+5. When the site sends a verification code, the AI requests it (`ask_user`), the bot asks you, and the sign up continues from the same page.
+6. When the account is created, the AI returns `done` and the final screenshot is sent.
 
-## রেসিপি
-সফল সাইন আপের ধাপগুলো (কোন ঘর, কী লিখতে হবে) `data/recipes/<সাইট>.json`-এ সেভ হয়। পরেরবার একই সাইটে AI ছাড়াই সেগুলো চলে, শেষে শুধু একবার AI দিয়ে দেখে নেয় অ্যাকাউন্ট খুলেছে কিনা। কোনো ধাপ না মিললে বাকিটা AI করে। মেনু থেকে রেসিপি মোছা বা বন্ধ করা যায়।
+## Recipes
+After a successful sign up, the steps are saved to `data/recipes/<site>.json`. The next sign up on the same site replays them without AI and makes a single AI call at the end to confirm success. If a step no longer matches, the AI continues from there. Recipes can be removed or disabled from the menu.
 
-## ফাইল
-| ফাইল | কাজ |
+## Files
+| File | Purpose |
 |---|---|
-| `bot.py` | টেলিগ্রাম মেনু, বাটন, সেটিং, সাইন আপ চালানো |
-| `agent.py` | AI লুপ, রেসিপি সেভ ও রিপ্লে |
-| `browser.py` | Chromium চালু, পেজ পড়া, ক্লিক/লেখা, প্রক্সি পার্স, IP চেক |
-| `gemini.py` | Gemini REST: মডেলের তালিকা, কোন মডেল কীসের জন্য, JSON উত্তর |
-| `store.py` | `data/settings.json` আর রেসিপি পড়া-লেখা |
-| `setup.bat`, `start.bat`, `start_hidden.vbs`, `stop.bat`, `autostart_on.bat`, `autostart_off.bat` | Windows-এ ইনস্টল, চালু, বন্ধ, অটো স্টার্ট |
+| `bot.py` | Telegram menus, buttons, settings, running sign ups |
+| `agent.py` | AI loop, recipe saving and replay |
+| `browser.py` | Chromium launch, page snapshot, actions, proxy parsing, IP check |
+| `gemini.py` | Gemini REST client: model list, model guidance, JSON responses |
+| `store.py` | Reading and writing `data/settings.json` and recipes |
+| `setup.bat`, `start.bat`, `start_hidden.vbs`, `stop.bat`, `autostart_on.bat`, `autostart_off.bat` | Windows install, start, stop, auto start |
 
-## টেলিগ্রাম মেনু
-- 🚀 নতুন সাইন আপ: লিংক → ইমেইল → (নির্দেশনা/স্ক্রিনশট) → শুরু। সরাসরি লিংক পাঠালেও শুরু হয়।
-- 🔑 Gemini API key: বসানো, বদলানো, মোছা। বসানোর সময়ই key যাচাই হয়।
-- 🤖 মডেল: key-এর সব মডেলের তালিকা, প্রতিটার পাশে কখন কাজে লাগে, 📋 বাটনে এক চাপে নাম কপি। মূল/ব্যাকআপ সেট, টেস্ট।
-- 🌐 প্রক্সি / IP: যোগ, তালিকা, চালু, টেস্ট (কোন IP আর দেশ দেখা যাচ্ছে), মোছা, বন্ধ।
-- 📚 রেসিপি: তালিকা, মোছা, চালু/বন্ধ।
-- 📊 স্ট্যাটাস, ❓ সাহায্য। কমান্ড: /menu /signup /cancel /models /proxy /status /myid
+## Telegram menu
+- 🚀 New Sign Up: link → email → optional instructions/screenshot → Start. Sending a link directly also starts one.
+- 🔑 Gemini API Key: set, change, remove. The key is verified when saved.
+- 🤖 Models: every model available to the key, with guidance on when to use each and one-tap 📋 copy buttons. Set main/backup, test.
+- 🌐 Proxy / IP: add, list, activate, test (shows IP, location and provider), remove, disable.
+- 📚 Recipes: list, remove, enable/disable.
+- 📊 Status, ❓ Help. Commands: /menu /signup /cancel /models /proxy /status /myid
 
-## পরে যা যোগ করা যায়
-- VPS/Railway-তে চালানোর জন্য Dockerfile
-- একসাথে কয়েকটা সাইন আপ
-- পেজের ভেতরের iframe ফর্ম সাপোর্ট
+## Possible next steps
+- Dockerfile for VPS/Railway
+- Several sign ups in parallel
+- Support for forms inside iframes
