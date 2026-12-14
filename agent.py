@@ -420,8 +420,10 @@ class SignupJob:
     def _is_generic_submit_click(st: dict) -> bool:
         if st.get("action") != "click":
             return False
-        txt = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".strip().lower()
-        return txt in ("continue", "next", "submit", "confirm", "ok", "done", "save", "sign up", "create account", "verify")
+        generic = {"continue", "next", "submit", "confirm", "ok", "done", "save", "sign up", "create account", "verify"}
+        desc = str(st.get("desc") or "").strip().lower()
+        loc_text = str((st.get("locator") or {}).get("text") or "").strip().lower()
+        return desc in generic or loc_text in generic
 
     @classmethod
     def _clean_steps(cls, steps: list[dict]) -> list[dict]:
@@ -438,17 +440,22 @@ class SignupJob:
                     continue
                 cleaned.append(st)
                 continue
-            # Collapse repeated retry cycles (e.g. Use a credit card -> Settings -> Use a credit card)
-            if st.get("locator") and not cls._is_generic_submit_click(st):
+            # Collapse short click-only retry loops (never slice across ask_user or form inputs)
+            if a == "click" and st.get("locator") and not cls._is_generic_submit_click(st):
+                win_start = max(0, len(cleaned) - 6)
                 dup_idx = next(
-                    (idx for idx, prev in enumerate(cleaned)
-                     if prev.get("action") == a
-                     and prev.get("locator") == st["locator"]
-                     and prev.get("value", "") == st.get("value", "")),
+                    (idx for idx in range(win_start, len(cleaned))
+                     if cleaned[idx].get("action") == "click"
+                     and cleaned[idx].get("locator") == st["locator"]),
                     None,
                 )
                 if dup_idx is not None:
-                    cleaned = cleaned[:dup_idx]
+                    has_form_progress = any(
+                        x.get("action") in ("ask_user", "fill", "type", "select")
+                        for x in cleaned[dup_idx:]
+                    )
+                    if not has_form_progress:
+                        cleaned = cleaned[:dup_idx]
             # If the same input locator was filled again before any page-changing click, keep the latest fill
             if a in ("fill", "type", "select") and st.get("locator"):
                 replaced = False
