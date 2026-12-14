@@ -37,13 +37,14 @@ OPTIONAL_CARD_KEYS = {
 }
 WAITLIST_RE = re.compile(r"\bwait\s*list\b", re.I)
 CARD_ERROR_RE = re.compile(
-    r"(card\s+(was\s+)?(declined|invalid|rejected|expired|not\s+supported|couldn'?t|could\s+not|cannot|failed)"
+    r"(card\s+(was\s+)?(declined|invalid|rejected|expired|not\s+supported|couldn['’]?t|could\s+not|cannot|failed)"
     r"|declined"
     r"|invalid\s+(card|number|expir|cvv|cvc|security|zip|postal)"
     r"|unable\s+to\s+(verify|process|charge|authorize)"
-    r"|try\s+(a\s+)?(different|another)\s+card"
+    r"|try\s+(adding\s+)?(a\s+)?(different|another)\s+card"
+    r"|double[-\s]check\s+your\s+card"
     r"|payment\s+(failed|declined|error|method)"
-    r"|couldn'?t\s+verify|could\s+not\s+verify|verification\s+failed"
+    r"|couldn['’]?t\s+verify|could\s+not\s+verify|verification\s+failed"
     r"|something\s+went\s+wrong)",
     re.I,
 )
@@ -55,7 +56,7 @@ class _WaitlistStop(Exception):
 
 MAX_CARD_ATTEMPTS_PER_RUN = 3
 TOO_MANY_ATTEMPTS_RE = re.compile(
-    r"(too\s+many\s+(attempts|tries|requests)|try\s+again\s+later|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded))",
+    r"(too\s+many\s+(failed\s+)?(attempts|tries|requests)|try\s+again\s+later|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded))",
     re.I,
 )
 
@@ -382,6 +383,92 @@ class SignupJob:
         except Exception:  # noqa: BLE001
             return False
 
+    async def _dismiss_card_error_modal(self) -> None:
+        """Close any popup modal (e.g. 'Couldn't verify card info' with 'OK' button) blocking the card form."""
+        for spec in (
+            {"tag": "button", "text": "OK"},
+            {"role": "button", "text": "OK"},
+            {"tag": "button", "text": "Ok"},
+            {"tag": "button", "text": "Close"},
+            {"css": 'button[aria-label*="close" i]'},
+        ):
+            try:
+                btn = await br.resolve(self.page, spec, timeout=1200)
+                await br.do_action(self.page, "click", btn)
+                await asyncio.sleep(0.6)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            await self.page.keyboard.press("Escape")
+            await asyncio.sleep(0.4)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _clear_and_fill(self, loc, value: str, action: str = "fill") -> None:
+        """Reliably clear an existing input (formatted card/expiry/CVV/ZIP) and enter the new value."""
+        try:
+            await loc.click(timeout=3000)
+            await loc.press("Control+a", timeout=1500)
+            await loc.press("Backspace", timeout=1500)
+        except Exception:  # noqa: BLE001
+            pass
+        await br.do_action(self.page, action, loc, value)
+
+    async def _refill_card_fields(self, card_steps: list[dict]) -> bool:
+        """Clear and refill card number, expiry, CVV, and ZIP code. Returns True only if card number was filled."""
+        filled_keys: set[str] = set()
+        # First try recorded step locators
+        for cst in card_steps:
+            tpl = str(cst.get("value", ""))
+            keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(tpl)}
+            try:
+                val = await self._value(tpl)
+                loc = await br.resolve(self.page, cst["locator"], timeout=3500)
+                await self._clear_and_fill(loc, val, cst.get("action", "fill"))
+                filled_keys |= keys
+            except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+
+        # Fallback by standard placeholder for any missing card field (number, MM/YY, CVV, ZIP)
+        fallbacks = [
+            ("card_number", "{{card_number}}", [
+                {"placeholder": "Credit card number"},
+                {"css": 'input[placeholder*="card" i]'},
+            ]),
+            ("card_expiry", "{{card_expiry}}", [
+                {"placeholder": "MM/YY"},
+                {"css": 'input[placeholder*="MM/YY" i]'},
+                {"css": 'input[placeholder*="exp" i]'},
+            ]),
+            ("card_cvv", "{{card_cvv}}", [
+                {"placeholder": "CVV"},
+                {"css": 'input[placeholder*="CVV" i]'},
+                {"css": 'input[placeholder*="CVC" i]'},
+            ]),
+            ("zip_code", "{{zip_code}}", [
+                {"placeholder": "ZIP code"},
+                {"css": 'input[placeholder*="ZIP" i]'},
+                {"css": 'input[placeholder*="postal" i]'},
+            ]),
+        ]
+        for key, tpl, specs in fallbacks:
+            if key in filled_keys or not self.data.get(key):
+                continue
+            for spec in specs:
+                try:
+                    loc = await br.resolve(self.page, spec, timeout=2000)
+                    await self._clear_and_fill(loc, await self._value(tpl), "fill")
+                    filled_keys.add(key)
+                    break
+                except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
+                    raise
+                except Exception:  # noqa: BLE001
+                    continue
+        return "card_number" in filled_keys
+
     async def _try_backup_cards(self, card_steps: list[dict], confirm_locator: dict | None) -> bool:
         """Send instant screenshot on each card failure, cap at 3 cards/run, and 10-day cooldown failed cards."""
         attempt = 0
@@ -437,16 +524,20 @@ class SignupJob:
             await self.progress(
                 f"💳 Card #{attempt} ({cur_mask}) failed → 10-day cooldown. Switching to backup card {nxt_mask}…"
             )
+            # 1) Dismiss the error popup modal (e.g. "Couldn't verify card info" -> click OK) BEFORE touching inputs!
+            await self._dismiss_card_error_modal()
+
+            # 2) Apply backup card data and clear+fill ALL 4 fields (number, expiry, CVV, ZIP)
             self._apply_card(nxt)
             self.history.append(f"(card failover) {cur_mask} -> 10d cooldown; trying backup {nxt_mask}")
-            for cst in card_steps:
-                try:
-                    loc = await br.resolve(self.page, cst["locator"], timeout=4000)
-                    await br.do_action(self.page, cst["action"], loc, await self._value(cst.get("value", "")))
-                except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
-                    raise
-                except Exception:  # noqa: BLE001
-                    continue
+            filled_ok = await self._refill_card_fields(card_steps)
+            if not filled_ok:
+                await self.progress(
+                    f"⚠️ Could not refill card form for backup {nxt_mask} — stopping without penalizing backup card."
+                )
+                raise _CardExhausted(
+                    f"Stopped: could not refill card fields for backup {nxt_mask} (backup card kept ready)."
+                )
             before_sig = await br.page_signature(self.page)
             before_url = getattr(self.page, "url", "") or ""
             await self._click_card_confirm(confirm_locator)
