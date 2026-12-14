@@ -33,6 +33,9 @@ ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_STEPS = int(os.getenv("MAX_STEPS", "40") or 40)
 ANSWER_TIMEOUT = 600  # seconds the bot waits for a code / answer
+# Short-lived notices are deleted after this many seconds (0 = never). Sign up results always stay.
+AUTO_DELETE = int(os.getenv("AUTO_DELETE_SECONDS", "5") or 0)
+INFO_DELETE = max(AUTO_DELETE * 3, 15) if AUTO_DELETE else 0   # test results you need to read
 
 # ---------------------------------------------------------------- logging
 store.DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -92,18 +95,95 @@ def kb_job():
 
 # ---------------------------------------------------------------- helpers
 
-async def reply(update: Update, text: str, kb=None, edit: bool = False):
-    """Edit the menu message when a button was pressed, otherwise send a new one."""
-    if edit and update.callback_query:
+# Chat cleanliness: only one menu and one input prompt are visible at a time, notices
+# disappear by themselves, and sign up results stay.
+MENU_MSGS: dict[int, list[int]] = {}
+PROMPT_MSGS: dict[int, int] = {}
+DELETE_TASKS: dict[tuple[int, int], asyncio.Task] = {}
+
+
+async def _delete_later(bot, chat_id: int, msg_id: int, seconds: int):
+    try:
+        await asyncio.sleep(seconds)
+        await bot.delete_message(chat_id, msg_id)
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001 - already deleted or too old
+        pass
+    finally:
+        DELETE_TASKS.pop((chat_id, msg_id), None)
+
+
+def delete_later(msg, seconds: int | None = None):
+    seconds = AUTO_DELETE if seconds is None else seconds
+    if msg is None or not seconds:
+        return
+    key = (msg.chat_id, msg.message_id)
+    DELETE_TASKS[key] = asyncio.get_running_loop().create_task(
+        _delete_later(msg.get_bot(), msg.chat_id, msg.message_id, seconds))
+
+
+def keep(chat_id: int, msg_id: int):
+    task = DELETE_TASKS.pop((chat_id, msg_id), None)
+    if task:
+        task.cancel()
+
+
+async def delete_now(bot, chat_id: int, ids):
+    for mid in ids:
+        if not mid:
+            continue
+        keep(chat_id, mid)
+        try:
+            await bot.delete_message(chat_id, mid)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def clear_screen(bot, chat_id: int, except_id: int | None = None):
+    """Remove the previous menus and input prompt."""
+    ids = [m for m in MENU_MSGS.pop(chat_id, []) if m != except_id]
+    p = PROMPT_MSGS.pop(chat_id, None)
+    if p and p != except_id:
+        ids.append(p)
+    await delete_now(bot, chat_id, ids)
+
+
+async def reply(update: Update, text: str, kb=None, edit: bool = False, kind: str = "menu",
+                seconds: int | None = None):
+    """Show a message.
+
+    kind="menu"   stays until the next menu replaces it (edited in place for button presses)
+    kind="prompt" asks for input; removed as soon as the user answers
+    kind="temp"   a notice, deleted after AUTO_DELETE seconds
+    """
+    chat = update.effective_chat
+    bot = update.get_bot()
+    if kind == "menu" and edit and update.callback_query and update.callback_query.message:
+        m = update.callback_query.message
+        edited = True
         try:
             await update.callback_query.edit_message_text(
                 text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
-            return
         except BadRequest as e:
-            if "not modified" in str(e).lower():
-                return
-    await update.effective_chat.send_message(
-        text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+            # "not modified" is fine; anything else (e.g. a photo result) -> send a new menu instead
+            edited = "not modified" in str(e).lower()
+        if edited:
+            keep(chat.id, m.message_id)          # a notice turned into a menu must not vanish
+            await clear_screen(bot, chat.id, except_id=m.message_id)
+            MENU_MSGS[chat.id] = [m.message_id]
+            return m
+    msg = await chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=kb,
+                                  disable_web_page_preview=True)
+    if kind == "menu":
+        await clear_screen(bot, chat.id)
+        MENU_MSGS[chat.id] = [msg.message_id]
+    elif kind == "prompt":
+        await clear_screen(bot, chat.id)
+        PROMPT_MSGS[chat.id] = msg.message_id
+    else:
+        delete_later(msg, seconds)
+    return msg
 
 
 def allowed(update: Update) -> bool:
@@ -221,7 +301,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job = context.application.bot_data.get("job")
     if job and not job["task"].done():
         job["task"].cancel()
-        await reply(update, "⛔ Cancelling the running sign up…")
+        await reply(update, "⛔ Cancelling the running sign up…", kind="temp")
     else:
         await reply(update, "Cancelled.", kb_main())
 
@@ -263,12 +343,14 @@ async def handle_key_text(update, context, text):
         await update.message.delete()   # don't leave the key sitting in the chat
     except BadRequest:
         pass
-    msg = await update.effective_chat.send_message("⏳ Verifying key…")
+    msg = await reply(update, "⏳ Verifying key…", kind="prompt")
     try:
         models = await gemini.list_models(text.strip())
     except (gemini.GeminiError, httpx.HTTPError) as e:
         await msg.edit_text(f"❌ Invalid key: {esc(e)}\n\nSend another key or /cancel", parse_mode=ParseMode.HTML)
         return
+    PROMPT_MSGS.pop(msg.chat_id, None)
+    delete_later(msg, INFO_DELETE)
     store.set("gemini_api_key", text.strip())
     context.application.bot_data["models_cache"] = models
     context.user_data["await"] = None
@@ -319,9 +401,11 @@ async def show_model_list(update, context):
     try:
         models = await fetch_models(context, force=True)
     except (gemini.GeminiError, httpx.HTTPError) as e:
-        await chat.send_message(f"❌ {esc(e)}", parse_mode=ParseMode.HTML,
-                                reply_markup=M([[B("🔑 API Key", callback_data="key:menu")]]))
+        await reply(update, f"❌ {esc(e)}", M([[B("🔑 API Key", callback_data="key:menu")]]), kind="temp",
+                    seconds=INFO_DELETE)
         return
+    await clear_screen(update.get_bot(), chat.id)
+    sent = []
     good, bad = [], []
     for m in models:
         ok, note = gemini.describe_model(m)
@@ -338,20 +422,20 @@ async def show_model_list(update, context):
     chunk = ""
     for line in lines:
         if len(chunk) + len(line) > 3800:
-            await chat.send_message(chunk, parse_mode=ParseMode.HTML)
+            sent.append(await chat.send_message(chunk, parse_mode=ParseMode.HTML))
             chunk = ""
         chunk += line + "\n"
     rows = [[B(f"📋 {n}", copy_text=CopyTextButton(text=n))] for n, _ in good[:40]]
     rows.append([B("⭐ Set Main Model", callback_data="model:set_main"),
                  B("🛟 Set Backup", callback_data="model:set_backup")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
-    await chat.send_message(chunk, parse_mode=ParseMode.HTML, reply_markup=M(rows))
+    sent.append(await chat.send_message(chunk, parse_mode=ParseMode.HTML, reply_markup=M(rows)))
+    MENU_MSGS[chat.id] = [m.message_id for m in sent]
 
 
 async def handle_model_text(update, context, text, slot):
     name = gemini.short_name(text.strip().strip("`").strip())
-    msg = await update.effective_chat.send_message(f"⏳ Testing <code>{esc(name)}</code>…",
-                                                   parse_mode=ParseMode.HTML)
+    msg = await reply(update, f"⏳ Testing <code>{esc(name)}</code>…", kind="prompt")
     try:
         models = await fetch_models(context)
         names = {gemini.short_name(m["name"]) for m in models}
@@ -367,6 +451,8 @@ async def handle_model_text(update, context, text, slot):
         return
     store.set("main_model" if slot == "main" else "backup_model", name)
     context.user_data["await"] = None
+    PROMPT_MSGS.pop(msg.chat_id, None)
+    delete_later(msg, INFO_DELETE)
     label = "Main model" if slot == "main" else "Backup model"
     await msg.edit_text(f"✅ {label} set to <code>{esc(name)}</code>", parse_mode=ParseMode.HTML,
                         reply_markup=M([[B("🤖 Models", callback_data="model:menu")],
@@ -385,8 +471,8 @@ async def test_models(update, context):
             lines.append(f"{label}: <code>{esc(name)}</code> ✅ Working")
         except (gemini.GeminiError, httpx.HTTPError) as e:
             lines.append(f"{label}: <code>{esc(name)}</code> ❌ {esc(str(e)[:150])}")
-    await update.effective_chat.send_message("\n".join(lines), parse_mode=ParseMode.HTML,
-                                             reply_markup=M([[B("🤖 Models", callback_data="model:menu")]]))
+    await reply(update, "\n".join(lines), M([[B("🤖 Models", callback_data="model:menu")]]),
+                kind="temp", seconds=INFO_DELETE)
 
 
 # ---------------------------------------------------------------- proxies
@@ -430,13 +516,14 @@ async def proxy_test(update, context, idx):
     proxies = store.get("proxies")
     raw = proxies[idx] if idx is not None and idx < len(proxies) else None
     label = f"Proxy {idx + 1}" if raw else "Direct connection"
-    msg = await update.effective_chat.send_message(f"⏳ Testing {label}…")
+    msg = await reply(update, f"⏳ Testing {label}…", kind="temp", seconds=0)
     try:
         text = f"✅ {label} is working.\nWebsites will see:\n" + await ip_report(context, raw)
     except Exception as e:  # noqa: BLE001
         text = f"❌ {label} is not working: {esc(str(e)[:200])}"
     await msg.edit_text(text, parse_mode=ParseMode.HTML,
                         reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+    delete_later(msg, INFO_DELETE)
 
 
 async def handle_proxy_text(update, context, text):
@@ -461,9 +548,8 @@ async def handle_proxy_text(update, context, text):
         out.append("Test with 🧪, then tap ✅ Use in the Proxy menu to activate.")
     if errors:
         out.append("❌ Could not parse:\n" + "\n".join(errors))
-    await update.effective_chat.send_message(
-        "\n".join(out) or "Nothing was added.", parse_mode=ParseMode.HTML,
-        reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+    await reply(update, "\n".join(out) or "Nothing was added.",
+                M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]), kind="temp", seconds=INFO_DELETE)
 
 
 # ---------------------------------------------------------------- recipes
@@ -521,19 +607,19 @@ async def handle_guide_text(update, context, text):
     lines = [x.rstrip() for x in text.strip().splitlines() if x.strip()]
     if len(lines) < 2:
         await reply(update, "❌ Send the site on the first line and the steps below it, for example:\n\n"
-                    + GUIDE_EXAMPLE)
+                    + GUIDE_EXAMPLE, kind="prompt")
         return
     first = lines[0].strip()
     domain = domain_of(first if "://" in first else "https://" + first)
     if not domain or "." not in domain:
-        await reply(update, "❌ The first line must be the site, e.g. <code>example.com</code>")
+        await reply(update, "❌ The first line must be the site, e.g. <code>example.com</code>", kind="prompt")
         return
     guides = store.get("site_guides") or {}
     guides[domain] = "\n".join(lines[1:])
     store.set("site_guides", guides)
     context.user_data["await"] = None
-    await reply(update, f"✅ Guide saved for <b>{esc(domain)}</b>.",
-                M([[B("📝 Site Guides", callback_data="guide:menu")], [B("◀️ Main Menu", callback_data="menu")]]))
+    await show_guide_menu(update, context, edit=False)
+    await reply(update, f"✅ Guide saved for <b>{esc(domain)}</b>.", kind="temp")
 
 
 # ---------------------------------------------------------------- sign up flow
@@ -541,7 +627,7 @@ async def handle_guide_text(update, context, text):
 async def start_signup_flow(update, context, url: str | None = None):
     job = context.application.bot_data.get("job")
     if job and not job["task"].done():
-        await reply(update, "⏳ A sign up is already running. Please wait for it to finish, or /cancel")
+        await reply(update, "⏳ A sign up is already running. Please wait for it to finish, or /cancel", kind="temp")
         return
     s = store.load()
     if not s["gemini_api_key"] or not s["main_model"]:
@@ -552,11 +638,11 @@ async def start_signup_flow(update, context, url: str | None = None):
     if url:
         context.user_data["su"]["url"] = url
         context.user_data["await"] = "su_email"
-        await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.")
+        await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
     else:
         context.user_data["await"] = "su_url"
         await reply(update, "🔗 Send the link of the site to sign up on.\n"
-                            "<i>The sign up page link works best.</i>")
+                            "<i>The sign up page link works best.</i>", kind="prompt")
 
 
 def normalize_url(text: str) -> str | None:
@@ -616,7 +702,7 @@ async def ask_profile(update, context):
             summary += f", {last['dob']}"
         rows.append([B(f"♻️ Use last details ({summary[:40]})", callback_data="su:profile_last")])
     rows.append([B("⏭ Skip", callback_data="su:profile_skip")])
-    await reply(update, PROFILE_PROMPT, M(rows))
+    await reply(update, PROFILE_PROMPT, M(rows), kind="prompt")
 
 
 async def handle_profile_text(update, context, text):
@@ -627,12 +713,15 @@ async def handle_profile_text(update, context, text):
     except BadRequest:
         pass
     if not fields:
-        await reply(update, "❌ No details were recognized. Please use the format shown:\n\n"
-                            "<code>First name: John\nLast name: Smith\nDate of birth: 15/08/1998</code>")
+        await reply(update, "❌ No details were recognized. Please use this format:\n\n"
+                            "<code>First name: John\nLast name: Smith\nDate of birth: 15/08/1998</code>",
+                    M([[B("⏭ Skip", callback_data="su:profile_skip")]]), kind="prompt")
         return
     if "dob" in fields and not pf.parse_dob(fields["dob"]):
         await reply(update, "❌ The date of birth was not recognized.\n"
-                            "Please use <b>DD/MM/YYYY</b>, for example <code>Date of birth: 15/08/1998</code>")
+                            "Please send the details again using <b>DD/MM/YYYY</b>, for example "
+                            "<code>Date of birth: 15/08/1998</code>",
+                    M([[B("⏭ Skip", callback_data="su:profile_skip")]]), kind="prompt")
         return
     if "dob" in fields:
         d, mth, y = pf.parse_dob(fields["dob"])
@@ -661,6 +750,7 @@ async def run_job(app: Application, job: dict, su: dict):
     bot = app.bot
     chat_id = job["chat_id"]
     domain = domain_of(su["url"])
+    await clear_screen(bot, chat_id)
     job["msg"] = await bot.send_message(chat_id, f"🚀 Starting sign up on {domain}…", reply_markup=kb_job())
 
     async def progress(text: str):
@@ -677,8 +767,9 @@ async def run_job(app: Application, job: dict, su: dict):
         fut = asyncio.get_running_loop().create_future()
         job["future"], job["secret"] = fut, secret
         note = "\n<i>Your reply will be deleted after it is received.</i>" if secret else ""
-        await bot.send_message(chat_id, f"❓ {esc(question)}{note}", parse_mode=ParseMode.HTML,
-                               reply_markup=kb_job())
+        m = await bot.send_message(chat_id, f"❓ {esc(question)}{note}", parse_mode=ParseMode.HTML,
+                                   reply_markup=kb_job())
+        job.setdefault("ask_ids", []).append(m.message_id)
         try:
             return await asyncio.wait_for(fut, ANSWER_TIMEOUT)
         except asyncio.TimeoutError:
@@ -725,10 +816,10 @@ async def run_job(app: Application, job: dict, su: dict):
         await bot.send_message(chat_id, f"❌ Error: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
                                reply_markup=kb_main())
     finally:
-        try:
-            await job["msg"].edit_reply_markup(None)
-        except Exception:  # noqa: BLE001
-            pass
+        # the live progress log is no longer needed once the result is posted
+        await delete_now(bot, chat_id, job.pop("ask_ids", []))
+        if job.get("msg"):
+            delete_later(job["msg"], AUTO_DELETE or None)
 
 
 # ---------------------------------------------------------------- button router
@@ -754,7 +845,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "key:set":
         ud["await"] = "key"
         await reply(update, "✏️ Paste and send your Gemini API key.\n"
-                            "<i>The message will be deleted after it is saved.</i>")
+                            "<i>The message will be deleted after it is saved.</i>", kind="prompt")
     elif data == "key:del":
         store.set("gemini_api_key", "")
         context.application.bot_data.pop("models_cache", None)
@@ -768,7 +859,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         slot = "main" if data.endswith("main") else "backup"
         ud["await"] = f"model_{slot}"
         label = "main" if slot == "main" else "backup"
-        await reply(update, f"✏️ Paste and send the {label} model name (as copied from the model list).")
+        await reply(update, f"✏️ Paste and send the {label} model name (as copied from the model list).",
+                    kind="prompt")
     elif data == "model:test":
         await test_models(update, context)
     elif data == "model:clear_backup":
@@ -782,7 +874,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "➕ Send one or more proxies, one per line.\n\n"
                             "Supported formats:\n<code>http://user:pass@1.2.3.4:8080</code>\n"
                             "<code>1.2.3.4:8080:user:pass</code>\n<code>1.2.3.4:8080</code>\n"
-                            "<code>socks5://1.2.3.4:1080</code> (without authentication)")
+                            "<code>socks5://1.2.3.4:1080</code> (without authentication)", kind="prompt")
     elif data == "proxy:off":
         store.set("active_proxy", None)
         await show_proxy_menu(update, context, edit=True)
@@ -828,7 +920,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_guide_menu(update, context)
     elif data == "guide:add":
         ud["await"] = "guide"
-        await reply(update, "✏️ Send the site on the first line and the steps below it:\n\n" + GUIDE_EXAMPLE)
+        await reply(update, "✏️ Send the site on the first line and the steps below it:\n\n" + GUIDE_EXAMPLE,
+                    kind="prompt")
     elif data.startswith("guide:"):
         _, op, n = data.split(":")
         guides = store.get("site_guides") or {}
@@ -885,10 +978,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except BadRequest:
                 pass
         job["future"].set_result(text.strip())
-        await update.effective_chat.send_message("👍 Received. Continuing…")
+        await delete_now(update.get_bot(), update.effective_chat.id, job.pop("ask_ids", []))
+        await reply(update, "👍 Received. Continuing…", kind="temp")
         return
 
     waiting = ud.get("await")
+    if waiting and PROMPT_MSGS.get(update.effective_chat.id):
+        await delete_now(update.get_bot(), update.effective_chat.id,
+                         [PROMPT_MSGS.pop(update.effective_chat.id)])
     if waiting == "key":
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
@@ -900,15 +997,17 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif waiting == "su_url":
         url = normalize_url(text)
         if not url:
-            await reply(update, "❌ That does not look like a valid link. Please send it again, or /cancel")
+            await reply(update, "❌ That does not look like a valid link. Please send it again, or /cancel",
+                        kind="prompt")
             return
         ud["su"]["url"] = url
         ud["await"] = "su_email"
-        await reply(update, "📧 Send the email address to sign up with.")
+        await reply(update, "📧 Send the email address to sign up with.", kind="prompt")
     elif waiting == "su_email":
         email = text.strip()
         if not EMAIL_RE.match(email):
-            await reply(update, "❌ That does not look like a valid email address. Please send it again, or /cancel")
+            await reply(update, "❌ That does not look like a valid email address. Please send it again, or /cancel",
+                        kind="prompt")
             return
         ud["su"]["email"] = email
         await ask_profile(update, context)
@@ -960,7 +1059,7 @@ async def on_startup(app: Application):
     ])
     for uid in ALLOWED:
         try:
-            await app.bot.send_message(uid, "🟢 Bot is online. Send /menu to begin.")
+            delete_later(await app.bot.send_message(uid, "🟢 Bot is online. Send /menu to begin."), INFO_DELETE)
         except Exception:  # noqa: BLE001 - user may not have started the bot yet
             pass
     log.info("Bot started. Allowed users: %s", ALLOWED or "none (setup mode)")

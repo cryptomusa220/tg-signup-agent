@@ -83,14 +83,21 @@ async def check_ip(pw: Playwright, proxy: dict | None, headless: bool = True) ->
     browser = await launch(pw, proxy, headless)
     try:
         page = await new_page(browser)
-        for url in ("https://ipinfo.io/json", "https://api.ipify.org?format=json"):
+        services = ("https://ipinfo.io/json", "http://ip-api.com/json",
+                    "https://api.ipify.org?format=json", "http://api.ipify.org?format=json")
+        for url in services:
             try:
-                resp = await page.goto(url, timeout=25000)
+                resp = await page.goto(url, timeout=20000)
                 if resp and resp.ok:
-                    return json.loads(await page.inner_text("body"))
+                    info = json.loads(await page.inner_text("body"))
+                    if "query" in info:   # ip-api.com field names
+                        info = {"ip": info.get("query"), "city": info.get("city"),
+                                "region": info.get("regionName"), "country": info.get("country"),
+                                "org": info.get("isp")}
+                    return info
             except Exception:  # noqa: BLE001 - try the next service
                 continue
-        raise RuntimeError("Could not reach the IP lookup service")
+        raise RuntimeError("No connection through this proxy (all IP lookup services failed). The proxy may be offline, blocked or the login details may be wrong")
     finally:
         await browser.close()
 

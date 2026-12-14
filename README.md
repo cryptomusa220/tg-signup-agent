@@ -73,6 +73,9 @@ example.com
 ```
 After the first successful sign up, the steps are also saved as a recipe and replayed without AI.
 
+## Clean chat
+Only the current menu stays on screen. Notices (confirmations, errors, "Received") are deleted after 5 seconds, test results after 15 seconds, and input prompts as soon as you answer. **Sign up results are never deleted.** Change the delay with `AUTO_DELETE_SECONDS` in `.env` (0 keeps everything).
+
 ## Proxies
 Use **🌐 Proxy / IP** to add, test, activate and remove proxies. If the active proxy fails, the bot does not fall back to your direct connection; it stops and reports the problem.
 
