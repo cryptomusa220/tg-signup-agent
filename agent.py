@@ -113,30 +113,38 @@ SITE RULES
   still add the Continue/Verify click after it (it is skipped automatically if the page moves on).
   If the email contains a link instead, ask_user key "link",
   then goto {{link}}.
-- Age confirmation ("Confirm your age"): ONLY IF a "Confirm your age" page appears (showing options like
-  "Upload ID photos" and "Use a credit card"), click "Use a credit card", then fill {{card_number}},
-  {{card_expiry}} (or {{card_exp_month}} and {{card_exp_year}}/{{card_exp_year_full}} if separate fields),
-  {{card_cvv}}, leave the pre-selected country as-is, fill {{zip_code}}, and click Continue. If no
-  "Confirm your age" page appears, do NOT look for or click any credit card option — continue normally.
-- Name and date of birth: some sites ask for date of birth alone without name fields, or ask for
-  name on a separate page later (or not at all). Fill only the fields visible on the current page
-  and click Continue; never fail just because a name field is absent.
+- Email & 6-digit verification code: fill "Mobile number or email" with {{email}} and click "Continue".
+  On the 6-digit code page ("enter the 6-digit code"), ask_user key "code", then use "type" (key by key)
+  on the FIRST of the 6 split boxes with {{code}}, leave "Remember this device" checked, and click "Confirm".
+- Name and date of birth: some sites ask for birthday alone (Month={{dob_month_name}}, Day={{dob_day_plain}},
+  Year={{dob_year}}) without name fields, or ask for name on a separate page later (or not at all). Fill
+  only the fields visible on the current page and click "Confirm" (or "Continue"); never fail just because
+  a name field is absent.
+- Age confirmation ("Confirm your age"): ONLY IF a "Confirm your age" page appears (showing "Upload ID photos"
+  and "Use a credit card"), click "Use a credit card". On the card form, fill "Credit card number" with
+  {{card_number}}, "MM/YY" with {{card_expiry}} (or separate month/year fields if shown), "CVV" with {{card_cvv}},
+  leave the country dropdown ("United States") unchanged, fill "ZIP code" with {{zip_code}}, and click "Confirm".
+  If no "Confirm your age" page appears, do NOT look for or click any credit card option — continue normally.
+- Welcome / Get started screen: if a welcome/terms screen appears with a blue "Continue" button at the bottom,
+  click "Continue" to enter the main app/home page.
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
 - Waitlist: if the page mentions "waitlist" or "wait list" (e.g. you are on the waitlist / joined waitlist),
   immediately return fail with reason "Stopped: waitlist page shown." Do NOT continue.
 - CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
 - Email already registered: fail and say so.
 - Referral / invite code redemption: IF referral_code is present in KNOWN DATA, do NOT return done on
-  the home page yet. After reaching the home page, complete these steps:
-  1. Click the 2-dot or 3-dot menu button at the BOTTOM-LEFT corner of the screen (never the top-left).
-  2. In the popup menu (showing items like Keyboard shortcuts, Download apps, Report an issue, Settings),
-     click "Settings".
-  3. Inside Settings, click "Redeem invite code".
-  4. Enter {{referral_code}} into the code field and click "Confirm".
-  5. Once the code is confirmed/redeemed, return done.
-- done as soon as the account clearly exists (dashboard, welcome or onboarding screen) — UNLESS
-  referral_code is in KNOWN DATA, in which case redeem {{referral_code}} first, then return done.
-  Optional onboarding questions are not needed.
+  the welcome or home page yet. After clicking "Continue" into the home/chat page, complete these exact steps:
+  1. Click the 2-line horizontal menu icon ("=") at the BOTTOM-LEFT corner of the screen (directly below the
+     download icon; never the top-left Chats menu). If the "=" icon is not listed, press "Control+," to open Settings.
+  2. In the popup menu (Keyboard shortcuts, Download apps, Report an issue, Settings), click "Settings".
+  3. Inside the Settings modal, click "Redeem invite code" (right above "Language").
+  4. In the "Redeem a code" modal (6 split one-character boxes), ALWAYS use "type" (key by key, NEVER "fill")
+     on the FIRST box with {{referral_code}}, then click the blue "Confirm" button.
+  5. Wait for the confirmation/result page after clicking "Confirm" to load, then return done (the final
+     screenshot of that page will be sent to the user).
+- done as soon as the account clearly exists (dashboard/home screen) — UNLESS referral_code is in KNOWN DATA,
+  in which case click through the welcome screen, redeem {{referral_code}}, confirm it, wait for the result
+  page to appear, and THEN return done. Optional onboarding questions are not needed.
 - Questions and reasons are short, professional English sentences.
 """
 
@@ -366,6 +374,7 @@ class SignupJob:
                 pass
         if not clicked:
             for spec in (
+                {"tag": "button", "text": "Confirm"},
                 {"tag": "button", "text": "Continue"},
                 {"tag": "button", "text": "Next"},
                 {"tag": "button", "text": "Submit"},
@@ -666,11 +675,11 @@ class SignupJob:
                 return await self._finish(False, "Stopped after several consecutive failed actions.")
         return await self._finish(False, f"Stopped: not finished within {self.max_steps} steps.")
 
-    async def _finish(self, ok: bool, message: str) -> Result:
+    async def _finish(self, ok: bool, message: str, *, save_recipe: bool = True) -> Result:
         shot = await self._shot()
         saved = False
         clean = self._clean_steps(self.steps)
-        if ok and self.use_recipes and clean:
+        if ok and save_recipe and self.use_recipes and clean:
             store.add_recipe_variant(domain_of(self.url), self.url, clean)
             saved = True
         return Result(ok, message, shot, saved, steps_taken=len(self.history),
@@ -691,13 +700,31 @@ class SignupJob:
             if recipe:
                 used_recipe = True
                 try:
-                    await self._replay(recipe)
+                    replayed_ok = await self._replay(recipe)
                 except _WaitlistStop:
                     await self.progress("⛔ Waitlist detected — stopping immediately.")
                     res = await self._finish(False, "Stopped: waitlist page shown.")
                     res.used_recipe = True
                     return res
-                # the AI loop then confirms the account exists, or finishes what is left
+                if replayed_ok:
+                    await br.settle(self.page)
+                    await asyncio.sleep(2.0)
+                    if await self._page_is_waitlist():
+                        await self.progress("⛔ Waitlist detected — stopping immediately.")
+                        res = await self._finish(False, "Stopped: waitlist page shown.")
+                        res.used_recipe = True
+                        return res
+                    referral_needed = bool(self.data.get("referral_code"))
+                    referral_done = any(
+                        "{{referral_code}}" in str(s.get("value", "")).replace(" ", "")
+                        for s in self.steps
+                    )
+                    if not referral_needed or referral_done:
+                        await self.progress("✅ Recipe completed — capturing final screenshot.")
+                        res = await self._finish(True, "Account created (completed from saved recipe).", save_recipe=False)
+                        res.used_recipe = True
+                        return res
+                # otherwise the AI loop confirms the account exists or finishes remaining steps (e.g. referral)
             result = await self._ai_loop()
             result.used_recipe = used_recipe
             return result
