@@ -234,6 +234,24 @@ def by_agent_id(page: Page, agent_id):
 
 # ---------------------------------------------------------------- actions
 
+async def open_url(page: Page, url: str):
+    """Open a URL without waiting for every slow script/ad on heavy sites.
+
+    Only fails if the site sends nothing at all within 60 seconds.
+    """
+    try:
+        await page.goto(url, wait_until="commit", timeout=60000)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(
+            "সাইট ৬০ সেকেন্ডেও সাড়া দেয়নি। লিংক ঠিক আছে কিনা, ইন্টারনেট বা প্রক্সি চলছে কিনা দেখুন।"
+        ) from e
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=30000)
+    except Exception:  # noqa: BLE001 - slow page: carry on with what has loaded
+        pass
+    await asyncio.sleep(3)
+
+
 async def settle(page: Page):
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -275,7 +293,7 @@ async def do_action(page: Page, action: str, loc=None, value: str = "", seconds:
     elif action == "scroll":
         await page.mouse.wheel(0, 700)
     elif action == "goto":
-        await page.goto(value, wait_until="domcontentloaded", timeout=45000)
+        await open_url(page, value)
     elif action == "wait":
         await asyncio.sleep(max(1.0, min(float(seconds or 3), 20.0)))
         return

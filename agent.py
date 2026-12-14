@@ -288,8 +288,7 @@ class SignupJob:
             self.page = await br.new_page(browser)
             self._track_new_tabs(self.page)
             await self.progress("🌐 নতুন ফাঁকা ব্রাউজারে সাইট খুলছি")
-            await self.page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-            await br.settle(self.page)
+            await br.open_url(self.page, self.url)
 
             used_recipe = False
             recipe = store.load_recipe(domain_of(self.url)) if self.use_recipes else None
@@ -304,7 +303,8 @@ class SignupJob:
             raise
         except Exception as e:  # noqa: BLE001
             shot = await self._shot() if self.page else None
-            return Result(False, f"সমস্যা হয়েছে: {str(e)[:300]}", shot)
+            first_line = (str(e).strip().splitlines() or ["অজানা সমস্যা"])[0]
+            return Result(False, f"সমস্যা হয়েছে: {first_line[:300]}", shot)
         finally:
             try:
                 await browser.close()
