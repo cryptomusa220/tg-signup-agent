@@ -32,7 +32,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "1.6"
+VERSION = "1.7"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(2 * 3600)) or 2 * 3600)
 MAX_STEPS = int(os.getenv("MAX_STEPS", "40") or 40)
@@ -531,7 +531,7 @@ async def test_models(update, context):
 
 # ---------------------------------------------------------------- proxies
 
-MAX_PROXY_BUTTONS = 12
+PROXIES_PER_PAGE = 10
 
 
 def is_us_info(info) -> bool:
@@ -542,13 +542,21 @@ def is_us_info(info) -> bool:
     return country in ("us", "usa", "united states", "united states of america")
 
 
-async def show_proxy_menu(update, context, edit=False):
+async def show_proxy_menu(update, context, edit=False, page: int | None = None):
     s = store.load()
     proxies, active = s["proxies"], s["active_proxy"]
+    total = len(proxies)
+    total_pages = max(1, (total + PROXIES_PER_PAGE - 1) // PROXIES_PER_PAGE)
+    if page is None:
+        default_page = (active // PROXIES_PER_PAGE) if (active is not None and 0 <= active < total) else 0
+        page = context.user_data.get("proxy_page", default_page)
+    page = max(0, min(int(page), total_pages - 1))
+    context.user_data["proxy_page"] = page
+
     lines = [f"🌐 <b>Proxy / IP</b> (v{VERSION})", ""]
-    lines.append("Current connection: " + (f"Proxy {active + 1}" if active is not None and active < len(proxies)
+    lines.append("Current connection: " + (f"Proxy {active + 1}" if active is not None and active < total
                                             else "🏠 Direct (no proxy)"))
-    lines.append(f"Saved proxies: {len(proxies)} (US only, single-use)")
+    lines.append(f"Saved proxies: {total} (US only, single-use)")
     lines.append(f"Auto switch: {'✅ On (always uses a working US proxy)' if s.get('auto_switch') else '⛔ Off'}")
     if s.get("last_proxy_check"):
         lines.append(f"Last health check: {esc(s['last_proxy_check'])}")
@@ -558,15 +566,21 @@ async def show_proxy_menu(update, context, edit=False):
     else:
         lines.append("No proxies saved.")
     rows = []
-    if len(proxies) <= MAX_PROXY_BUTTONS:
-        for i in range(len(proxies)):
-            icon = "✅" if i == active else "🔴"
-            rows.append([B(f"{icon} Use {i + 1}", callback_data=f"proxy:use:{i}"),
-                         B(f"🧪 Test {i + 1}", callback_data=f"proxy:test:{i}"),
-                         B(f"🗑 {i + 1}", callback_data=f"proxy:del:{i}")])
-    else:
-        lines.append("Large list: use <code>/useproxy 7</code>, <code>/testproxy 7</code> or "
-                     "<code>/delproxy 7</code> with the proxy number.")
+    start = page * PROXIES_PER_PAGE
+    end = min(start + PROXIES_PER_PAGE, total)
+    for i in range(start, end):
+        icon = "✅" if i == active else "🔴"
+        rows.append([B(f"{icon} Use {i + 1}", callback_data=f"proxy:use:{i}"),
+                     B(f"🧪 Test {i + 1}", callback_data=f"proxy:test:{i}"),
+                     B(f"🗑 {i + 1}", callback_data=f"proxy:del:{i}")])
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(B("◀️ Prev", callback_data=f"proxy:page:{page - 1}"))
+        nav.append(B(f"📄 {page + 1}/{total_pages}", callback_data="proxy:noop"))
+        if page < total_pages - 1:
+            nav.append(B("Next ▶️", callback_data=f"proxy:page:{page + 1}"))
+        rows.append(nav)
     rows.append([B("➕ Add Proxies", callback_data="proxy:add"),
                  B("🧪 Test All", callback_data="proxy:testall")])
     rows.append([B("🔁 Auto Switch: " + ("On" if s.get("auto_switch") else "Off"), callback_data="proxy:auto"),
@@ -1275,6 +1289,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raw = store.active_proxy_string()
         idx = store.get("active_proxy") if raw else None
         await proxy_test(update, context, idx)
+    elif data == "proxy:noop":
+        return
+    elif data.startswith("proxy:page:"):
+        page = int(data.split(":")[2])
+        await show_proxy_menu(update, context, edit=True, page=page)
     elif data.startswith("proxy:"):
         _, op, n = data.split(":")
         i = int(n)
