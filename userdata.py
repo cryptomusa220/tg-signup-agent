@@ -12,10 +12,23 @@ ALIASES = {
     "pass": "password", "passwd": "password",
     "verification_code": "code", "security_code": "code", "email_code": "code",
     "mobile": "phone", "phone_number": "phone",
+    "card": "card_number", "card_no": "card_number", "cardnumber": "card_number",
+    "credit_card": "card_number", "credit_card_number": "card_number", "cc": "card_number", "cc_number": "card_number",
+    "expiry": "card_expiry", "exp": "card_expiry", "expiration": "card_expiry", "expiration_date": "card_expiry",
+    "expiry_date": "card_expiry", "month_year": "card_expiry", "mm_yy": "card_expiry", "exp_date": "card_expiry",
+    "card_exp": "card_expiry",
+    "exp_month": "card_exp_month", "expiry_month": "card_exp_month", "month": "card_exp_month",
+    "exp_year": "card_exp_year", "expiry_year": "card_exp_year", "year": "card_exp_year",
+    "cvv": "card_cvv", "cvc": "card_cvv", "cvv2": "card_cvv", "card_code": "card_cvv",
+    "zip": "zip_code", "zipcode": "zip_code", "postal": "zip_code", "postal_code": "zip_code", "postcode": "zip_code",
 }
 
 # Keys whose values are never shown to the AI or echoed in chat.
-SECRET_KEYS = {"password", "code", "otp", "pin", "link"}
+SECRET_KEYS = {
+    "password", "code", "otp", "pin", "link",
+    "card_number", "card_cvv", "card_expiry", "card_expiry_full",
+    "card_exp_month", "card_exp_month_plain", "card_exp_year", "card_exp_year_full",
+}
 
 EXAMPLES = {
     "first_name": "Example: John",
@@ -28,6 +41,10 @@ EXAMPLES = {
     "phone": "Include the country code. Example: +8801712345678",
     "code": "Example: 482913",
     "link": "Paste the full link, starting with https://",
+    "card_number": "Example: 4111111111111111",
+    "card_expiry": "Format: MM/YY (example: 08/28)",
+    "card_cvv": "Example: 123",
+    "zip_code": "Example: 10001",
 }
 
 QUESTIONS = {
@@ -41,6 +58,10 @@ QUESTIONS = {
     "code": "Please send the verification code from your email.",
     "otp": "Please send the one-time code you received.",
     "link": "Please copy and send the verification link from your email.",
+    "card_number": "Please send the credit card number.",
+    "card_expiry": "Please send the card expiry date (MM/YY).",
+    "card_cvv": "Please send the card CVV.",
+    "zip_code": "Please send the billing ZIP / postal code.",
 }
 
 
@@ -83,6 +104,31 @@ def parse_dob(text: str):
     return d, mo, y
 
 
+def parse_card_expiry(text: str):
+    """Return (month, year_2digit, year_4digit) or None. Accepts MM/YY, MM/YYYY, MM-YY, MM YY, MMYY."""
+    t = str(text or "").strip()
+    m = re.fullmatch(r"(\d{1,2})\s*[/\-. ]\s*(\d{2}|\d{4})", t)
+    if not m:
+        m = re.fullmatch(r"(\d{2})(\d{2}|\d{4})", t)
+    if not m:
+        return None
+    mo = int(m.group(1))
+    yr_raw = m.group(2)
+    y4 = int(yr_raw) if len(yr_raw) == 4 else 2000 + int(yr_raw)
+    y2 = y4 % 100
+    if not (1 <= mo <= 12 and 2020 <= y4 <= 2099):
+        return None
+    return mo, y2, y4
+
+
+def mask_card(num: str) -> str:
+    """Return masked card like '**** 1234'."""
+    digits = re.sub(r"\D", "", str(num or ""))
+    if len(digits) >= 4:
+        return f"**** {digits[-4:]}"
+    return "****" if digits else ""
+
+
 def derive(data: dict) -> None:
     """Add every placeholder the AI may need, computed from what the user gave."""
     if data.get("dob"):
@@ -104,3 +150,21 @@ def derive(data: dict) -> None:
         parts = data["name"].split()
         if len(parts) >= 2:
             data["first_name"], data["last_name"] = parts[0], " ".join(parts[1:])
+    if data.get("card_number"):
+        digits = re.sub(r"\D", "", str(data["card_number"]))
+        if digits:
+            data["card_number"] = digits
+    if not data.get("card_expiry") and data.get("card_exp_month") and data.get("card_exp_year"):
+        data["card_expiry"] = f"{data['card_exp_month']}/{data['card_exp_year']}"
+    if data.get("card_expiry"):
+        parsed_exp = parse_card_expiry(data["card_expiry"])
+        if parsed_exp:
+            mo, y2, y4 = parsed_exp
+            data.update({
+                "card_expiry": f"{mo:02d}/{y2:02d}",
+                "card_expiry_full": f"{mo:02d}/{y4}",
+                "card_exp_month": f"{mo:02d}",
+                "card_exp_month_plain": str(mo),
+                "card_exp_year": f"{y2:02d}",
+                "card_exp_year_full": str(y4),
+            })

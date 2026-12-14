@@ -77,7 +77,9 @@ EFFICIENCY RULES
 
 DATA RULES
 - Never type personal data literally. Use placeholders: {{email}}, {{password}}, {{code}},
-  {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}.
+  {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}, {{card_number}}, {{card_expiry}} (MM/YY),
+  {{card_expiry_full}} (MM/YYYY), {{card_exp_month}} (MM), {{card_exp_month_plain}} (M),
+  {{card_exp_year}} (YY), {{card_exp_year_full}} (YYYY), {{card_cvv}}, {{zip_code}}.
 - Date of birth: {{dob_day}} (08), {{dob_day_plain}} (8), {{dob_month}} (08), {{dob_month_plain}} (8),
   {{dob_month_name}} (August), {{dob_month_short}} (Aug), {{dob_year}}, {{dob_iso}} (YYYY-MM-DD, for
   <input type=date>), {{dob}} (DD/MM/YYYY), {{dob_us}} (MM/DD/YYYY). Look at the options="..." of each
@@ -100,6 +102,10 @@ SITE RULES
   still add the Continue/Verify click after it (it is skipped automatically if the page moves on).
   If the email contains a link instead, ask_user key "link",
   then goto {{link}}.
+- Age confirmation ("Confirm your age"): if shown options like "Upload ID photos" and "Use a credit card",
+  click "Use a credit card". On the card form, fill {{card_number}}, {{card_expiry}} (or {{card_exp_month}}
+  and {{card_exp_year}}/{{card_exp_year_full}} if separate fields), {{card_cvv}}, leave the pre-selected
+  country as-is, fill {{zip_code}}, and click Continue.
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
 - CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
 - Email already registered: fail and say so.
@@ -153,10 +159,13 @@ class SignupJob:
             if key == "dob" and not pf.parse_dob(answer):
                 q = "That date was not recognized.\n" + pf.EXAMPLES["dob"]
                 continue
+            if key == "card_expiry" and not pf.parse_card_expiry(answer):
+                q = "That expiry date was not recognized.\n" + pf.EXAMPLES["card_expiry"]
+                continue
             self.data[key] = answer
             pf.derive(self.data)
             return
-        raise RuntimeError("A valid date of birth was not provided")
+        raise RuntimeError(f"A valid {key.replace('_', ' ')} was not provided")
 
     async def _value(self, template: str) -> str:
         template = str(template or "")
@@ -166,6 +175,8 @@ class SignupJob:
                 continue
             if k.startswith("dob"):
                 await self._ask_key("dob")
+            elif k.startswith("card_exp"):
+                await self._ask_key("card_expiry")
             elif k == "name" and not self.data.get("first_name"):
                 await self._ask_key("first_name")
                 await self._ask_key("last_name")
@@ -178,11 +189,13 @@ class SignupJob:
     def _known_data(self) -> str:
         out = []
         for k in sorted(self.data):
-            if k.startswith("dob_"):
+            if k.startswith("dob_") or k.startswith("card_exp"):
                 continue
             out.append(f"{k}=(provided)" if k in pf.SECRET_KEYS else f"{k}={self.data[k]}")
         if "dob" in self.data:
             out.append("dob_* placeholders available")
+        if "card_expiry" in self.data:
+            out.append("card_expiry/card_exp_* placeholders available")
         return ", ".join(out)
 
     async def _auto_advanced(self, before: str) -> bool:

@@ -59,7 +59,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone")
+CARD_FIELDS = ("card_number", "card_expiry", "card_exp_month", "card_exp_year", "card_cvv", "zip_code")
+PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone") + CARD_FIELDS
 PROFILE_PROMPT = (
     "👤 <b>Profile Details</b>\n"
     "Most sites ask for these. Send them in this format:\n\n"
@@ -70,6 +71,17 @@ PROFILE_PROMPT = (
     "• Date format: <b>DD/MM/YYYY</b>\n"
     "• Password is optional. If omitted, you will be asked when the site needs it.\n"
     "• Your message is deleted after it is read."
+)
+CARD_PROMPT = (
+    "💳 <b>Credit Card Details (Optional)</b>\n"
+    "If the site asks to confirm your age with a credit card, send:\n\n"
+    "<code>Card number: 4111111111111111\n"
+    "Expiry: 08/28\n"
+    "CVV: 123\n"
+    "ZIP code: 10001</code>\n\n"
+    "• Expiry format: <b>MM/YY</b> (or MM/YYYY)\n"
+    "• Tap <b>Skip</b> if not needed.\n"
+    "• Your message is deleted immediately after it is read."
 )
 
 
@@ -908,11 +920,20 @@ async def show_ready(update, context):
     su = context.user_data["su"]
     d = su["data"]
     name = d.get("name") or " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x)
+    card_txt = "Ask when needed"
+    if d.get("card_number"):
+        bits = [pf.mask_card(d["card_number"])]
+        if d.get("card_expiry"):
+            bits.append(d["card_expiry"])
+        if d.get("zip_code"):
+            bits.append(f"ZIP {d['zip_code']}")
+        card_txt = ", ".join(bits)
     text = ("🧾 <b>Ready to Start</b>\n"
             f"🔗 {esc(su['url'])}\n📧 {esc(su['email'])}\n"
             f"👤 Name: {esc(name) or 'Ask when needed'}\n"
             f"🎂 Date of birth: {esc(d.get('dob')) or 'Ask when needed'}\n"
             f"🔐 Password: {'Provided' if d.get('password') else 'Ask when needed'}\n"
+            f"💳 Card: {esc(card_txt)}\n"
             f"📝 Instructions: {esc(' / '.join(su['notes'])) or 'None'}\n"
             f"🖼 Reference screenshot: {'Attached' if su['hint'] else 'None'}\n\n"
             "Optionally send extra instructions or a reference screenshot now, then tap Start.")
@@ -979,6 +1000,57 @@ async def handle_profile_text(update, context, text):
     su["data"].update(fields)
     su["notes"] += notes
     store.set("last_profile", {k: v for k, v in su["data"].items() if k in ("first_name", "last_name", "name", "dob")})
+    if any(k in su["data"] for k in CARD_FIELDS):
+        pf.derive(su["data"])
+        store.set("last_card", {k: v for k, v in su["data"].items()
+                                if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
+        context.user_data["await"] = "su_notes"
+        await show_ready(update, context)
+    else:
+        await ask_card(update, context)
+
+
+async def ask_card(update, context):
+    context.user_data["await"] = "su_card"
+    last = store.get("last_card") or {}
+    rows = []
+    if last.get("card_number"):
+        parts = [pf.mask_card(last["card_number"])]
+        if last.get("card_expiry"):
+            parts.append(last["card_expiry"])
+        if last.get("zip_code"):
+            parts.append(f"ZIP {last['zip_code']}")
+        summary = ", ".join(parts)
+        rows.append([B(f"♻️ Use last card ({summary[:40]})", callback_data="su:card_last")])
+    rows.append([B("⏭ Skip", callback_data="su:card_skip")])
+    await reply(update, CARD_PROMPT, M(rows), kind="prompt")
+
+
+async def handle_card_text(update, context, text):
+    su = context.user_data["su"]
+    fields, notes = parse_fields(text)
+    try:
+        await update.message.delete()
+    except BadRequest:
+        pass
+    card_fields = {k: v for k, v in fields.items() if k in CARD_FIELDS}
+    if not card_fields:
+        await reply(update, "❌ No card details were recognized. Please use this format:\n\n"
+                            "<code>Card number: 4111111111111111\nExpiry: 08/28\nCVV: 123\nZIP code: 10001</code>",
+                    M([[B("⏭ Skip", callback_data="su:card_skip")]]), kind="prompt")
+        return
+    if not card_fields.get("card_expiry") and card_fields.get("card_exp_month") and card_fields.get("card_exp_year"):
+        card_fields["card_expiry"] = f"{card_fields['card_exp_month']}/{card_fields['card_exp_year']}"
+    if "card_expiry" in card_fields and not pf.parse_card_expiry(card_fields["card_expiry"]):
+        await reply(update, "❌ The expiry date was not recognized.\n"
+                            "Please send the details again using <b>MM/YY</b>, for example <code>Expiry: 08/28</code>",
+                    M([[B("⏭ Skip", callback_data="su:card_skip")]]), kind="prompt")
+        return
+    su["data"].update(card_fields)
+    pf.derive(su["data"])
+    su["notes"] += notes
+    store.set("last_card", {k: v for k, v in su["data"].items()
+                            if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
     context.user_data["await"] = "su_notes"
     await show_ready(update, context)
 
@@ -1236,6 +1308,14 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if data == "su:profile_last":
             ud["su"]["data"].update(store.get("last_profile") or {})
+        await ask_card(update, context)
+    elif data in ("su:card_last", "su:card_skip"):
+        if "su" not in ud:
+            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            return
+        if data == "su:card_last":
+            ud["su"]["data"].update(store.get("last_card") or {})
+            pf.derive(ud["su"]["data"])
         ud["await"] = "su_notes"
         await show_ready(update, context)
     elif data == "su:start":
@@ -1304,9 +1384,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ask_profile(update, context)
     elif waiting == "su_profile":
         await handle_profile_text(update, context, text)
+    elif waiting == "su_card":
+        await handle_card_text(update, context, text)
     elif waiting == "su_notes":
         parse_notes(ud["su"], text)
-        if any(k == "password" for k in ud["su"]["data"]):
+        if any(k in pf.SECRET_KEYS for k in ud["su"]["data"]):
             try:
                 await update.message.delete()
             except BadRequest:
