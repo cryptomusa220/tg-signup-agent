@@ -28,6 +28,7 @@ PAGE_ACTIONS = {"press", "scroll", "goto", "wait"}
 TERMINAL = {"done", "fail", "ask_user"}
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 MAX_BATCH = 8
+OPTIONAL_NAME_KEYS = {"first_name", "last_name", "name"}
 
 ACTION_LABEL = {
     "click": "Clicking",
@@ -106,6 +107,9 @@ SITE RULES
   click "Use a credit card". On the card form, fill {{card_number}}, {{card_expiry}} (or {{card_exp_month}}
   and {{card_exp_year}}/{{card_exp_year_full}} if separate fields), {{card_cvv}}, leave the pre-selected
   country as-is, fill {{zip_code}}, and click Continue.
+- Name and date of birth: some sites ask for date of birth alone without name fields, or ask for
+  name on a separate page later (or not at all). Fill only the fields visible on the current page
+  and click Continue; never fail just because a name field is absent.
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
 - CAPTCHA or "verify you are human": fail and say so. Never try to solve or bypass it.
 - Email already registered: fail and say so.
@@ -220,14 +224,74 @@ class SignupJob:
 
     # ------------------------------------------------------------ recipe replay
 
+    @staticmethod
+    def _is_optional_name_step(st: dict) -> bool:
+        if st.get("action") not in ("fill", "type", "select"):
+            return False
+        keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(str(st.get("value", "")))}
+        return bool(keys) and keys <= OPTIONAL_NAME_KEYS
+
+    async def _try_deferred_names(self, deferred: list[dict], submit_locator: dict | None) -> bool:
+        """If skipped name fields appear on a later page, fill them and click Continue without AI."""
+        if not deferred:
+            return False
+        try:
+            first_loc = await br.resolve(self.page, deferred[0]["locator"], timeout=2000)
+        except Exception:  # noqa: BLE001
+            return False
+        await self.progress("📚 Filling name fields on this page from recipe")
+        for idx, dst in enumerate(deferred):
+            try:
+                loc = first_loc if idx == 0 else await br.resolve(self.page, dst["locator"], timeout=2000)
+                await br.do_action(self.page, dst["action"], loc, await self._value(dst.get("value", "")))
+                self.history.append(f"(recipe) deferred {dst['action']} {dst.get('desc', '')} -> ok")
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+        clicked = False
+        if submit_locator:
+            try:
+                btn = await br.resolve(self.page, submit_locator, timeout=2000)
+                await br.do_action(self.page, "click", btn)
+                clicked = True
+            except Exception:  # noqa: BLE001
+                pass
+        if not clicked:
+            for spec in (
+                {"tag": "button", "text": "Continue"},
+                {"tag": "button", "text": "Next"},
+                {"tag": "button", "text": "Submit"},
+                {"css": 'button[type="submit"]'},
+            ):
+                try:
+                    btn = await br.resolve(self.page, spec, timeout=1200)
+                    await br.do_action(self.page, "click", btn)
+                    clicked = True
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+        if clicked:
+            self.history.append("(recipe) clicked Continue after deferred name fields -> ok")
+        return True
+
     async def _replay(self, recipe: dict) -> bool:
         steps = recipe.get("steps", [])
         await self.progress(f"📚 Saved recipe found ({len(steps)} steps). Running it without AI.")
         misses, skip_click = 0, False
+        deferred_names: list[dict] = []
+        only_skipped_names = False
         for i, st in enumerate(steps, 1):
             a = st["action"]
             skip_this = skip_click and a == "click"
             skip_click = False          # only the step right after the code can be skipped
+            if a == "click" and only_skipped_names:
+                # The entire page was name-only fields that did not appear; skip its submit click too.
+                self.steps.append(st)
+                self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent name page")
+                only_skipped_names = False
+                continue
+            is_opt_name = self._is_optional_name_step(st)
             try:
                 if a == "ask_user":
                     if pf.norm_key(st["key"]) not in self.data:
@@ -237,11 +301,16 @@ class SignupJob:
                         self.history.append("(recipe) skipped Continue: the site advanced after the code")
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
-                    loc = await br.resolve(self.page, st["locator"])
+                    timeout = 2500 if is_opt_name else 10000
+                    loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     before = await br.page_signature(self.page)
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
+                    only_skipped_names = False
                     if "{{code}}" in str(st.get("value", "")).replace(" ", ""):
                         skip_click = await self._auto_advanced(before)
+                    if a == "click" and deferred_names:
+                        if await self._try_deferred_names(deferred_names, st.get("locator")):
+                            deferred_names.clear()
                 else:
                     await br.do_action(self.page, a, None, await self._value(st.get("value", "")),
                                        st.get("seconds", 0))
@@ -251,6 +320,12 @@ class SignupJob:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
+                if is_opt_name:
+                    deferred_names.append(st)
+                    only_skipped_names = True
+                    self.steps.append(st)   # preserve in recipe for runs where name IS shown
+                    self.history.append(f"(recipe) skipped absent name field '{st.get('desc', '')}'")
+                    continue
                 # A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once.
                 if a == "click" and misses == 0 and i < len(steps):
                     misses += 1
