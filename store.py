@@ -206,6 +206,10 @@ def remove_proxies(raws) -> int:
     gone = list(raws)
     data["proxies"] = [p for p in proxies if p not in gone]
     data["dead_proxies"] = [p for p in (data.get("dead_proxies") or []) if p not in gone]
-    data["active_proxy"] = data["proxies"].index(active) if active in data["proxies"] else None
+    if active in data["proxies"]:
+        data["active_proxy"] = data["proxies"].index(active)
+    else:
+        # the selected proxy was removed: fall back to the first remaining one, never silently to direct
+        data["active_proxy"] = 0 if data["proxies"] and active is not None else None
     save(data)
     return len(proxies) - len(data["proxies"])

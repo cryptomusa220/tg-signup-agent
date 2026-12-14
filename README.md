@@ -83,9 +83,10 @@ Only the current menu stays on screen. Notices (confirmations, errors, "Received
 Use **🌐 Proxy / IP** to add, test, activate and remove proxies. If the active proxy fails, the bot does not fall back to your direct connection; it stops and reports the problem.
 
 - **Add Proxies**: paste many at once, one per line.
-- **🧪 Test All**: checks every proxy and marks the ones with no connection (❌).
-- **🔁 Auto Switch**: when the active proxy has no connection, the bot moves to the next working one before starting. It only reacts to connection failures, never to a website refusing a sign up.
-- Failed proxies are listed in a message with a single **🗑 Delete** button.
+- **🧪 Test All**: checks every proxy now and deletes the ones with no connection.
+- **🔁 Auto Switch**: with it on, a sign up always runs through a working proxy, even if none is selected. Before each sign up the active proxy is checked; dead ones are deleted and the next working one becomes active. It reacts only to connection failures, never to a website refusing a sign up. If no proxy works, the sign up is not started (it never falls back to your home connection).
+- **Hourly health check**: every hour the bot tests all proxies and deletes dead ones automatically, then tells you what was removed.
+- Each sign up shows which connection it uses, e.g. `🌐 Using proxy 2: IP 54.39.158.138 (France)`.
 - Large lists: `/useproxy 7`, `/testproxy 7`, `/delproxy 7`.
 
 Supported formats: `http://user:pass@1.2.3.4:8080`, `1.2.3.4:8080:user:pass`, `1.2.3.4:8080`, `socks5://1.2.3.4:1080` (SOCKS without authentication only).
