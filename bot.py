@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 
 import httpx
@@ -80,8 +81,8 @@ def kb_main():
         [B("🚀 New Sign Up", callback_data="su:new")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("🌐 Proxy / IP", callback_data="proxy:menu"), B("📚 Recipes", callback_data="rec:menu")],
-        [B("📝 Site Guides", callback_data="guide:menu"), B("📊 Status", callback_data="status")],
-        [B("❓ Help", callback_data="help")],
+        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📝 Site Guides", callback_data="guide:menu")],
+        [B("📊 Status", callback_data="status"), B("❓ Help", callback_data="help")],
     ])
 
 
@@ -318,6 +319,37 @@ async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_model_list(update, context)
 
 
+async def cmd_proxy_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/useproxy N, /testproxy N, /delproxy N"""
+    if not allowed(update):
+        return await deny(update)
+    cmd = update.message.text.split()[0].lstrip("/").split("@")[0].lower()
+    proxies = store.get("proxies")
+    try:
+        i = int(context.args[0]) - 1
+        raw = proxies[i]
+        if i < 0:
+            raise IndexError
+    except (IndexError, ValueError):
+        await reply(update, f"Usage: <code>/{cmd} 3</code> (a number from 1 to {len(proxies)})", kind="temp",
+                    seconds=INFO_DELETE)
+        return
+    if cmd == "useproxy":
+        store.set("active_proxy", i)
+        await reply(update, f"✅ Proxy {i + 1} is now active.", kind="temp")
+    elif cmd == "testproxy":
+        await proxy_test(update, context, i)
+    else:
+        store.remove_proxies([raw])
+        await reply(update, f"🗑 Proxy {i + 1} deleted.", kind="temp")
+
+
+async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return await deny(update)
+    await send_accounts_file(update, context)
+
+
 async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
@@ -477,29 +509,118 @@ async def test_models(update, context):
 
 # ---------------------------------------------------------------- proxies
 
+MAX_PROXY_BUTTONS = 12
+
+
 async def show_proxy_menu(update, context, edit=False):
     s = store.load()
     proxies, active = s["proxies"], s["active_proxy"]
+    dead = set(s.get("dead_proxies") or [])
     lines = ["🌐 <b>Proxy / IP</b>", ""]
     lines.append("Current connection: " + (f"Proxy {active + 1}" if active is not None and active < len(proxies)
                                             else "🏠 Direct (no proxy)"))
+    lines.append(f"Auto switch on connection failure: {'✅ On' if s.get('auto_switch') else '⛔ Off'}")
     lines.append("")
     if proxies:
         for i, p in enumerate(proxies):
-            mark = "✅" if i == active else "▫️"
-            lines.append(f"{mark} {i + 1}. <code>{esc(br.mask_proxy(p))}</code>")
+            mark = "✅" if i == active else ("❌" if p in dead else "▫️")
+            line = f"{mark} {i + 1}. <code>{esc(br.mask_proxy(p))}</code>"
+            if sum(len(x) for x in lines) + len(line) > 3300:
+                lines.append(f"… and {len(proxies) - i} more")
+                break
+            lines.append(line)
+        lines.append("")
+        lines.append("✅ active   ❌ failed last test")
     else:
         lines.append("No proxies saved.")
     rows = []
-    for i in range(len(proxies)):
-        rows.append([B(f"✅ Use {i + 1}", callback_data=f"proxy:use:{i}"),
-                     B(f"🧪 Test {i + 1}", callback_data=f"proxy:test:{i}"),
-                     B(f"🗑 {i + 1}", callback_data=f"proxy:del:{i}")])
-    rows.append([B("➕ Add Proxy", callback_data="proxy:add"),
+    if len(proxies) <= MAX_PROXY_BUTTONS:
+        for i in range(len(proxies)):
+            rows.append([B(f"✅ Use {i + 1}", callback_data=f"proxy:use:{i}"),
+                         B(f"🧪 Test {i + 1}", callback_data=f"proxy:test:{i}"),
+                         B(f"🗑 {i + 1}", callback_data=f"proxy:del:{i}")])
+    else:
+        lines.append("Large list: use <code>/useproxy 7</code>, <code>/testproxy 7</code> or "
+                     "<code>/delproxy 7</code> with the proxy number.")
+    rows.append([B("➕ Add Proxies", callback_data="proxy:add"),
+                 B("🧪 Test All", callback_data="proxy:testall")])
+    rows.append([B("🔁 Auto Switch: " + ("On" if s.get("auto_switch") else "Off"), callback_data="proxy:auto"),
                  B("🏠 Disable Proxy", callback_data="proxy:off")])
     rows.append([B("🔎 Check Current IP", callback_data="proxy:ip")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
+
+
+async def send_dead_report(bot, chat_id: int):
+    """A lasting message listing failed proxies with a single Delete button."""
+    dead = store.get("dead_proxies") or []
+    if not dead:
+        return
+    lines = [f"⚠️ <b>{len(dead)} proxy(s) are not working</b>", ""]
+    for p in dead[:60]:
+        lines.append(f"❌ <code>{esc(br.mask_proxy(p))}</code>")
+    if len(dead) > 60:
+        lines.append(f"… and {len(dead) - 60} more")
+    await bot.send_message(chat_id, "\n".join(lines), parse_mode=ParseMode.HTML,
+                           reply_markup=M([[B(f"🗑 Delete {len(dead)} proxy(s)", callback_data="proxy:deldead")]]))
+
+
+async def test_all_proxies(update, context):
+    proxies = store.get("proxies")
+    if not proxies:
+        await reply(update, "No proxies saved.", kind="temp")
+        return
+    msg = await reply(update, f"⏳ Testing {len(proxies)} proxies…", kind="temp", seconds=0)
+    results = await br.check_many(context.application.bot_data["pw"], proxies)
+    bad = [p for p in proxies if not isinstance(results.get(p), dict)]
+    for p in proxies:
+        if isinstance(results.get(p), dict):
+            store.mark_alive(p)
+    store.mark_dead(bad)
+    await msg.edit_text(f"🧪 Test complete: ✅ {len(proxies) - len(bad)} working, ❌ {len(bad)} not working.",
+                        reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+    delete_later(msg, INFO_DELETE)
+    await send_dead_report(update.get_bot(), update.effective_chat.id)
+
+
+async def pick_working_proxy(pw, progress):
+    """Return (raw, parsed) for a working proxy, switching away from dead ones if auto switch is on.
+
+    Only connection failures count. A website refusing a sign up never triggers a switch.
+    """
+    s = store.load()
+    raw = store.active_proxy_string()
+    if not raw:
+        return None, None
+    try:
+        await br.check_ip(pw, br.parse_proxy(raw))
+        store.mark_alive(raw)
+        return raw, br.parse_proxy(raw)
+    except Exception:  # noqa: BLE001
+        store.mark_dead([raw])
+    if not s.get("auto_switch"):
+        raise RuntimeError("The active proxy has no connection, so the sign up was not started on your "
+                           "direct connection. Enable Auto Switch or choose another proxy.")
+    proxies = s["proxies"]
+    start = proxies.index(raw)
+    dead = set(store.get("dead_proxies") or [])
+    failed = start
+    for step in range(1, len(proxies)):
+        cand = proxies[(start + step) % len(proxies)]
+        if cand in dead:
+            continue
+        await progress(f"🔁 Proxy {failed + 1} has no connection. Trying proxy {proxies.index(cand) + 1}")
+        try:
+            await br.check_ip(pw, br.parse_proxy(cand))
+        except Exception:  # noqa: BLE001
+            store.mark_dead([cand])
+            failed = proxies.index(cand)
+            continue
+        store.mark_alive(cand)
+        store.set("active_proxy", proxies.index(cand))
+        return cand, br.parse_proxy(cand)
+    raise RuntimeError("None of the saved proxies has a connection. The sign up was not started on your "
+                       "direct connection.")
 
 
 async def ip_report(context, raw: str | None) -> str:
@@ -519,8 +640,12 @@ async def proxy_test(update, context, idx):
     msg = await reply(update, f"⏳ Testing {label}…", kind="temp", seconds=0)
     try:
         text = f"✅ {label} is working.\nWebsites will see:\n" + await ip_report(context, raw)
+        if raw:
+            store.mark_alive(raw)
     except Exception as e:  # noqa: BLE001
         text = f"❌ {label} is not working: {esc(str(e)[:200])}"
+        if raw:
+            store.mark_dead([raw])
     await msg.edit_text(text, parse_mode=ParseMode.HTML,
                         reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
     delete_later(msg, INFO_DELETE)
@@ -571,6 +696,46 @@ async def show_recipe_menu(update, context, edit=True):
     rows.append([B("⛔ Disable Recipes" if on else "✅ Enable Recipes", callback_data="rec:toggle")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
+
+
+# ---------------------------------------------------------------- saved accounts
+
+async def show_accounts_menu(update, context, edit=True):
+    items = store.list_accounts()
+    lines = ["📁 <b>Saved Accounts</b>",
+             "Every successful sign up is saved here automatically.", "",
+             f"Total: <b>{len(items)}</b>"]
+    for a in items[-5:][::-1]:
+        lines.append(f"• {esc(a.get('site'))}: {esc(a.get('email'))} ({esc(a.get('created_at'))})")
+    rows = []
+    if items:
+        rows.append([B("📄 Download Accounts File", callback_data="acc:file")])
+    rows.append([B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit)
+
+
+def accounts_text(items: list[dict]) -> str:
+    out = [f"Saved accounts ({len(items)})", f"Exported {time.strftime('%Y-%m-%d %H:%M')}", "=" * 40, ""]
+    for i, a in enumerate(items, 1):
+        name = a.get("name") or " ".join(x for x in (a.get("first_name"), a.get("last_name")) if x)
+        out += [f"{i}. {a.get('site', '')}",
+                f"   Email:         {a.get('email', '')}",
+                f"   Name:          {name or '-'}",
+                f"   Date of birth: {a.get('dob') or '-'}",
+                f"   Created:       {a.get('created_at', '')}",
+                ""]
+    return "\r\n".join(out)
+
+
+async def send_accounts_file(update, context):
+    items = store.list_accounts()
+    if not items:
+        await reply(update, "No accounts saved yet.", kind="temp")
+        return
+    data = accounts_text(items).encode("utf-8-sig")
+    await update.effective_chat.send_document(
+        document=data, filename=f"accounts_{time.strftime('%Y%m%d_%H%M')}.txt",
+        caption=f"📁 {len(items)} saved account(s)")
 
 
 # ---------------------------------------------------------------- site guides
@@ -778,18 +943,20 @@ async def run_job(app: Application, job: dict, su: dict):
             job["future"] = None
 
     try:
-        raw = store.active_proxy_string()
-        proxy = br.parse_proxy(raw) if raw else None
-        if proxy:
+        if store.active_proxy_string():
             await progress("🌐 Checking proxy")
+            dead_before = len(store.get("dead_proxies") or [])
             try:
-                await br.check_ip(app.bot_data["pw"], proxy, HEADLESS)
-            except Exception as e:  # noqa: BLE001
-                await bot.send_message(chat_id, "❌ The active proxy is not working, so the sign up was not "
-                                                f"started on your direct connection.\n{esc(str(e)[:200])}",
-                                       parse_mode=ParseMode.HTML,
+                raw, proxy = await pick_working_proxy(app.bot_data["pw"], progress)
+            except RuntimeError as e:
+                await bot.send_message(chat_id, f"❌ {esc(e)}", parse_mode=ParseMode.HTML,
                                        reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+                await send_dead_report(bot, chat_id)
                 return
+            if len(store.get("dead_proxies") or []) > dead_before:
+                await send_dead_report(bot, chat_id)
+        else:
+            proxy = None
         s = store.load()
         agent = SignupJob(
             app.bot_data["pw"], make_think(progress), ask, progress,
@@ -798,6 +965,17 @@ async def run_job(app: Application, job: dict, su: dict):
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
         )
         result = await agent.run()
+        if result.ok:
+            d = agent.data
+            store.add_account({
+                "site": domain,
+                "email": su["email"],
+                "first_name": d.get("first_name", ""),
+                "last_name": d.get("last_name", ""),
+                "name": d.get("name", ""),
+                "dob": d.get("dob", ""),
+                "created_at": time.strftime("%Y-%m-%d %H:%M"),
+            })
         head = "✅ <b>Sign Up Completed</b>" if result.ok else "❌ <b>Sign Up Not Completed</b>"
         caption = (f"{head}\n🔗 {esc(domain)}\n📧 {esc(su['email'])}\n💬 {esc(result.message)}"
                    + ("\n📚 Recipe saved. The next sign up on this site will be faster." if result.recipe_saved else "")
@@ -875,6 +1053,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             "Supported formats:\n<code>http://user:pass@1.2.3.4:8080</code>\n"
                             "<code>1.2.3.4:8080:user:pass</code>\n<code>1.2.3.4:8080</code>\n"
                             "<code>socks5://1.2.3.4:1080</code> (without authentication)", kind="prompt")
+    elif data == "proxy:testall":
+        await test_all_proxies(update, context)
+    elif data == "proxy:auto":
+        store.set("auto_switch", not store.get("auto_switch"))
+        await show_proxy_menu(update, context, edit=True)
+    elif data == "proxy:deldead":
+        n = store.remove_proxies(store.get("dead_proxies") or [])
+        try:
+            await q.edit_message_text(f"🗑 Deleted {n} proxy(s).")
+            delete_later(q.message)
+        except BadRequest:
+            pass
+    elif data == "acc:menu":
+        await show_accounts_menu(update, context)
+    elif data == "acc:file":
+        await send_accounts_file(update, context)
     elif data == "proxy:off":
         store.set("active_proxy", None)
         await show_proxy_menu(update, context, edit=True)
@@ -896,12 +1090,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif op == "test":
             await proxy_test(update, context, i)
         elif op == "del":
-            s["proxies"].pop(i)
-            if s["active_proxy"] == i:
-                s["active_proxy"] = None
-            elif s["active_proxy"] is not None and s["active_proxy"] > i:
-                s["active_proxy"] -= 1
-            store.save(s)
+            store.remove_proxies([s["proxies"][i]])
             await show_proxy_menu(update, context, edit=True)
 
     elif data == "rec:menu":
@@ -1054,6 +1243,7 @@ async def on_startup(app: Application):
         BotCommand("cancel", "Cancel the current task"),
         BotCommand("models", "Model list"),
         BotCommand("proxy", "Proxy / IP settings"),
+        BotCommand("accounts", "Download saved accounts file"),
         BotCommand("status", "Status"),
         BotCommand("myid", "Show my Telegram ID"),
     ])
@@ -1105,6 +1295,8 @@ def main():
     app.add_handler(CommandHandler("signup", cmd_signup))
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("proxy", cmd_proxy))
+    app.add_handler(CommandHandler(["useproxy", "testproxy", "delproxy"], cmd_proxy_number))
+    app.add_handler(CommandHandler("accounts", cmd_accounts))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))

@@ -5,7 +5,6 @@ no history, no saved logins), optionally behind a proxy, and it is closed
 when the job ends.
 """
 import asyncio
-import json
 import re
 from urllib.parse import urlsplit
 
@@ -78,28 +77,49 @@ async def new_page(browser: Browser) -> Page:
     return page
 
 
-async def check_ip(pw: Playwright, proxy: dict | None, headless: bool = True) -> dict:
-    """Which IP do websites see? Returns ipinfo-style dict."""
-    browser = await launch(pw, proxy, headless)
+IP_SERVICES = ("https://ipinfo.io/json", "http://ip-api.com/json",
+               "https://api.ipify.org?format=json", "http://api.ipify.org?format=json")
+
+
+async def check_ip(pw: Playwright, proxy: dict | None, headless: bool = True,
+                   services=IP_SERVICES, timeout_ms: int = 15000) -> dict:
+    """Which IP do websites see through this proxy? Lightweight: no browser window is opened."""
+    ctx = await pw.request.new_context(proxy=proxy, ignore_https_errors=True,
+                                       extra_http_headers={"User-Agent": USER_AGENT})
     try:
-        page = await new_page(browser)
-        services = ("https://ipinfo.io/json", "http://ip-api.com/json",
-                    "https://api.ipify.org?format=json", "http://api.ipify.org?format=json")
         for url in services:
             try:
-                resp = await page.goto(url, timeout=20000)
-                if resp and resp.ok:
-                    info = json.loads(await page.inner_text("body"))
-                    if "query" in info:   # ip-api.com field names
-                        info = {"ip": info.get("query"), "city": info.get("city"),
-                                "region": info.get("regionName"), "country": info.get("country"),
-                                "org": info.get("isp")}
-                    return info
+                resp = await ctx.get(url, timeout=timeout_ms)
+                if not resp.ok:
+                    continue
+                info = await resp.json()
+                if "query" in info:   # ip-api.com field names
+                    info = {"ip": info.get("query"), "city": info.get("city"),
+                            "region": info.get("regionName"), "country": info.get("country"),
+                            "org": info.get("isp")}
+                return info
             except Exception:  # noqa: BLE001 - try the next service
                 continue
-        raise RuntimeError("No connection through this proxy (all IP lookup services failed). The proxy may be offline, blocked or the login details may be wrong")
+        raise RuntimeError("No connection through this proxy (all IP lookup services failed). "
+                           "The proxy may be offline, blocked, or the login details may be wrong")
     finally:
-        await browser.close()
+        await ctx.dispose()
+
+
+async def check_many(pw: Playwright, raws: list[str], concurrency: int = 6) -> dict:
+    """Test many proxies at once. Returns {raw: info dict or error string}."""
+    sem = asyncio.Semaphore(concurrency)
+    out = {}
+
+    async def one(raw):
+        async with sem:
+            try:
+                out[raw] = await check_ip(pw, parse_proxy(raw))
+            except Exception as e:  # noqa: BLE001
+                out[raw] = str(e).splitlines()[0][:120]
+
+    await asyncio.gather(*(one(r) for r in raws))
+    return out
 
 
 # ---------------------------------------------------------------- page snapshot
