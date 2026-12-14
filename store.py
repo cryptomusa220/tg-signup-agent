@@ -110,6 +110,18 @@ def set_proxy_cooldown(raw: str, seconds: int) -> None:
     save(data)
 
 
+def clear_proxy_cooldown(raw: str) -> None:
+    """Remove cooldown from a proxy (used when the user manually selects it)."""
+    if not raw:
+        return
+    data = load()
+    cooldowns = data.get("proxy_cooldowns") or {}
+    if raw in cooldowns:
+        cooldowns.pop(raw, None)
+        data["proxy_cooldowns"] = cooldowns
+        save(data)
+
+
 def next_available_proxy_index(after_raw: str | None = None, data: dict | None = None) -> int | None:
     """Index of the next proxy not on cooldown (wrapping around), or None if all are cooling down."""
     data = load() if data is None else data

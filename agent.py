@@ -29,6 +29,11 @@ TERMINAL = {"done", "fail", "ask_user"}
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 MAX_BATCH = 8
 OPTIONAL_NAME_KEYS = {"first_name", "last_name", "name"}
+OPTIONAL_CARD_KEYS = {
+    "card_number", "card_expiry", "card_expiry_full",
+    "card_exp_month", "card_exp_month_plain", "card_exp_year", "card_exp_year_full",
+    "card_cvv", "zip_code",
+}
 
 ACTION_LABEL = {
     "click": "Clicking",
@@ -103,10 +108,11 @@ SITE RULES
   still add the Continue/Verify click after it (it is skipped automatically if the page moves on).
   If the email contains a link instead, ask_user key "link",
   then goto {{link}}.
-- Age confirmation ("Confirm your age"): if shown options like "Upload ID photos" and "Use a credit card",
-  click "Use a credit card". On the card form, fill {{card_number}}, {{card_expiry}} (or {{card_exp_month}}
-  and {{card_exp_year}}/{{card_exp_year_full}} if separate fields), {{card_cvv}}, leave the pre-selected
-  country as-is, fill {{zip_code}}, and click Continue.
+- Age confirmation ("Confirm your age"): ONLY IF a "Confirm your age" page appears (showing options like
+  "Upload ID photos" and "Use a credit card"), click "Use a credit card", then fill {{card_number}},
+  {{card_expiry}} (or {{card_exp_month}} and {{card_exp_year}}/{{card_exp_year_full}} if separate fields),
+  {{card_cvv}}, leave the pre-selected country as-is, fill {{zip_code}}, and click Continue. If no
+  "Confirm your age" page appears, do NOT look for or click any credit card option — continue normally.
 - Name and date of birth: some sites ask for date of birth alone without name fields, or ask for
   name on a separate page later (or not at all). Fill only the fields visible on the current page
   and click Continue; never fail just because a name field is absent.
@@ -240,6 +246,53 @@ class SignupJob:
         keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(str(st.get("value", "")))}
         return bool(keys) and keys <= OPTIONAL_NAME_KEYS
 
+    @staticmethod
+    def _is_optional_card_step(st: dict) -> bool:
+        a = st.get("action")
+        if a in ("fill", "type", "select"):
+            keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(str(st.get("value", "")))}
+            return bool(keys) and keys <= OPTIONAL_CARD_KEYS
+        if a == "click":
+            txt = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".lower()
+            return "credit card" in txt
+        return False
+
+    @staticmethod
+    def _clean_steps(steps: list[dict]) -> list[dict]:
+        """Remove redundant retries, duplicate fills on the same field, and trailing waits/scrolls."""
+        cleaned: list[dict] = []
+        for raw_st in steps:
+            st = {k: v for k, v in raw_st.items() if not k.startswith("_")}
+            a = st.get("action")
+            if a == "wait":
+                continue
+            # Deduplicate repeated ask_user for the same key
+            if a == "ask_user":
+                if any(x.get("action") == "ask_user" and x.get("key") == st.get("key") for x in cleaned):
+                    continue
+                cleaned.append(st)
+                continue
+            # If the same input locator was filled again before any page-changing click, keep the latest fill
+            if a in ("fill", "type", "select") and st.get("locator"):
+                replaced = False
+                for idx in range(len(cleaned) - 1, -1, -1):
+                    prev = cleaned[idx]
+                    if prev.get("action") in ("click", "goto", "press"):
+                        break
+                    if prev.get("action") in ("fill", "type", "select") and prev.get("locator") == st["locator"]:
+                        cleaned[idx] = st
+                        replaced = True
+                        break
+                if replaced:
+                    continue
+            # Deduplicate back-to-back identical clicks on the exact same locator
+            if a == "click" and cleaned and cleaned[-1].get("action") == "click" and cleaned[-1].get("locator") == st.get("locator"):
+                continue
+            cleaned.append(st)
+        while cleaned and cleaned[-1].get("action") in ("scroll", "wait"):
+            cleaned.pop()
+        return cleaned
+
     async def _try_deferred_names(self, deferred: list[dict], submit_locator: dict | None) -> bool:
         """If skipped name fields appear on a later page, fill them and click Continue without AI."""
         if not deferred:
@@ -290,17 +343,31 @@ class SignupJob:
         misses, skip_click = 0, False
         deferred_names: list[dict] = []
         only_skipped_names = False
+        skip_card_section = False
         for i, st in enumerate(steps, 1):
             a = st["action"]
             skip_this = skip_click and a == "click"
             skip_click = False          # only the step right after the code can be skipped
+            is_opt_name = self._is_optional_name_step(st)
+            is_opt_card = self._is_optional_card_step(st)
+            if skip_card_section:
+                if is_opt_card:
+                    self.steps.append(st)
+                    self.history.append(f"(recipe) skipped optional card step '{st.get('desc', '')}'")
+                    continue
+                if a == "click":
+                    # Skip the Continue click belonging to the absent card verification page.
+                    self.steps.append(st)
+                    self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent card page")
+                    skip_card_section = False
+                    continue
+                skip_card_section = False
             if a == "click" and only_skipped_names:
                 # The entire page was name-only fields that did not appear; skip its submit click too.
                 self.steps.append(st)
                 self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent name page")
                 only_skipped_names = False
                 continue
-            is_opt_name = self._is_optional_name_step(st)
             try:
                 if a == "ask_user":
                     if pf.norm_key(st["key"]) not in self.data:
@@ -310,7 +377,7 @@ class SignupJob:
                         self.history.append("(recipe) skipped Continue: the site advanced after the code")
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
-                    timeout = 2500 if is_opt_name else 10000
+                    timeout = 2500 if (is_opt_name or is_opt_card) else 10000
                     loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     before = await br.page_signature(self.page)
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
@@ -334,6 +401,11 @@ class SignupJob:
                     only_skipped_names = True
                     self.steps.append(st)   # preserve in recipe for runs where name IS shown
                     self.history.append(f"(recipe) skipped absent name field '{st.get('desc', '')}'")
+                    continue
+                if is_opt_card:
+                    skip_card_section = True
+                    self.steps.append(st)   # preserve in recipe for runs where Confirm your age DOES appear
+                    self.history.append(f"(recipe) skipped absent card step '{st.get('desc', '')}'")
                     continue
                 # A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once.
                 if a == "click" and misses == 0 and i < len(steps):
@@ -397,6 +469,7 @@ class SignupJob:
             start_sig = await br.page_signature(self.page)
             start_url = self.page.url
             turn_errors, labels, asked = 0, [], False
+            turn_steps: list[dict] = []
 
             for n, act in enumerate(actions, 1):
                 action = str(act.get("action", "")).lower().strip()
@@ -416,7 +489,7 @@ class SignupJob:
                     asked = True
                     key = pf.norm_key(act.get("key") or "answer")
                     await self._ask_key(key, act.get("question"))
-                    self.steps.append({"action": "ask_user", "key": key, "question": act.get("question")})
+                    turn_steps.append({"action": "ask_user", "key": key, "question": act.get("question")})
                     self.history.append(f"T{step}.{n} ask_user key={key} -> user answered")
                     break
 
@@ -432,18 +505,25 @@ class SignupJob:
                             raise ValueError(f"element {act.get('id')} is not in the list")
                         loc = br.by_agent_id(self.page, el["id"])
                         before = await br.page_signature(self.page)
+                        before_url = self.page.url
                         await br.do_action(self.page, action, loc, await self._value(template))
-                        self.steps.append({"action": action, "locator": br.locator_spec(el),
-                                           "value": template, "desc": what})
+                        after = await br.page_signature(self.page)
+                        changed = (after != before) or (self.page.url != before_url)
+                        turn_steps.append({"action": action, "locator": br.locator_spec(el),
+                                           "value": template, "desc": what, "_changed": changed})
                         if "{{code}}" in template.replace(" ", "") and await self._auto_advanced(before):
                             self.history.append(f"T{step}.{n} {action} code -> ok, the site continued "
                                                 "automatically (no Continue click needed)")
                             break
                     elif action in PAGE_ACTIONS:
+                        before = await br.page_signature(self.page)
+                        before_url = self.page.url
                         await br.do_action(self.page, action, None, await self._value(template),
                                            act.get("seconds", 0))
                         if action != "wait":
-                            self.steps.append({"action": action, "value": template})
+                            after = await br.page_signature(self.page)
+                            changed = (after != before) or (self.page.url != before_url)
+                            turn_steps.append({"action": action, "value": template, "_changed": changed})
                     else:
                         raise ValueError(f"unknown action '{action}'")
                     self.history.append(f"T{step}.{n} {action} [{act.get('id', '')}] '{what}' "
@@ -459,8 +539,17 @@ class SignupJob:
             if not asked:
                 await self.progress(f"🤖 Step {step}: " + ", ".join(labels) + (" ⚠️" if turn_errors else ""))
             await br.settle(self.page)
-            if not asked and not turn_errors and await br.page_signature(self.page) == start_sig:
+            end_sig = await br.page_signature(self.page)
+            page_changed = (end_sig != start_sig) or (self.page.url != start_url)
+            if not asked and not turn_errors and not page_changed:
                 self.history.append(f"T{step} result: page did not change")
+
+            # Only record effective steps in the recipe: drop wrong/no-op clicks that did not change the page.
+            for st in turn_steps:
+                a = st.get("action")
+                if a in ("click", "press", "scroll") and not page_changed and not st.get("_changed"):
+                    continue
+                self.steps.append({k: v for k, v in st.items() if not k.startswith("_")})
             failed_turns = failed_turns + 1 if turn_errors else 0
             if failed_turns >= 5:
                 return await self._finish(False, "Stopped after several consecutive failed actions.")
@@ -469,12 +558,13 @@ class SignupJob:
     async def _finish(self, ok: bool, message: str) -> Result:
         shot = await self._shot()
         saved = False
-        if ok and self.use_recipes and self.steps:
+        clean = self._clean_steps(self.steps)
+        if ok and self.use_recipes and clean:
             store.save_recipe(domain_of(self.url), {
                 "domain": domain_of(self.url),
                 "start_url": self.url,
                 "saved_at": time.strftime("%Y-%m-%d %H:%M"),
-                "steps": self.steps,
+                "steps": clean,
             })
             saved = True
         return Result(ok, message, shot, saved, steps_taken=len(self.history),

@@ -356,8 +356,9 @@ async def cmd_proxy_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     seconds=INFO_DELETE)
         return
     if cmd == "useproxy":
+        store.clear_proxy_cooldown(raw)
         store.set("active_proxy", i)
-        await reply(update, f"✅ Proxy {i + 1} is now active.", kind="temp")
+        await reply(update, f"✅ Proxy {i + 1} is now active (cooldown cleared).", kind="temp")
     elif cmd == "testproxy":
         await proxy_test(update, context, i)
     else:
@@ -1291,6 +1292,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_proxy_menu(update, context, edit=True)
             return
         if op == "use":
+            raw_sel = s["proxies"][i]
+            cooldowns = s.get("proxy_cooldowns") or {}
+            cooldowns.pop(raw_sel, None)
+            s["proxy_cooldowns"] = cooldowns
             s["active_proxy"] = i
             store.save(s)
             await show_proxy_menu(update, context, edit=True)
