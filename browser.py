@@ -6,6 +6,7 @@ when the job ends.
 """
 import asyncio
 import re
+import sys
 from urllib.parse import urlsplit
 
 from playwright.async_api import Browser, Page, Playwright
@@ -59,7 +60,25 @@ def mask_proxy(raw: str) -> str:
 # ---------------------------------------------------------------- launch
 
 async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> Browser:
-    args = ["--disable-blink-features=AutomationControlled", "--no-first-run"]
+    args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--mute-audio",
+    ]
+    if sys.platform.startswith("linux"):
+        # Essential & much faster inside Termux proot-distro Ubuntu (ARM64)
+        args.extend([
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--renderer-process-limit=2",
+        ])
     if proxy:
         # Prevent WebRTC from leaking the local/Wi-Fi IP outside the proxy.
         args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
@@ -72,8 +91,20 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
     return await pw.chromium.launch(**kwargs)
 
 
+async def _abort_heavy_assets(route):
+    if route.request.resource_type in ("media", "font"):
+        await route.abort()
+    else:
+        await route.continue_()
+
+
 async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
-    ctx_kwargs = {"viewport": VIEWPORT, "user_agent": USER_AGENT, "locale": "en-US"}
+    ctx_kwargs = {
+        "viewport": VIEWPORT,
+        "user_agent": USER_AGENT,
+        "locale": "en-US",
+        "reduced_motion": "reduce",
+    }
     if timezone_id:
         ctx_kwargs["timezone_id"] = timezone_id
     try:
@@ -83,6 +114,10 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         ctx = await browser.new_context(**ctx_kwargs)
     page = await ctx.new_page()
     page.set_default_timeout(15000)
+    try:
+        await page.route("**/*", _abort_heavy_assets)
+    except Exception:  # noqa: BLE001
+        pass
     return page
 
 
@@ -196,7 +231,7 @@ async def snapshot(page: Page) -> dict:
     try:
         snap = await page.evaluate(_SNAPSHOT_JS)
     except Exception:  # noqa: BLE001 - page may be mid-navigation
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.8)
         snap = await page.evaluate(_SNAPSHOT_JS)
     snap["url"] = page.url
     try:
@@ -294,12 +329,12 @@ async def open_url(page: Page, url: str):
         await page.wait_for_load_state("domcontentloaded", timeout=30000)
     except Exception:  # noqa: BLE001 - slow page: carry on with what has loaded
         pass
-    await asyncio.sleep(3)
+    await asyncio.sleep(1.5)
 
 
 async def settle(page: Page, quick: bool = False):
     if quick:
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.15)
         return
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -380,7 +415,7 @@ async def smart_fill(page: Page, loc, value: str):
         await smart_click(page, loc)
         await page.keyboard.press("Control+A")
         await page.keyboard.press("Backspace")
-        await page.keyboard.type(value, delay=35)
+        await page.keyboard.type(value, delay=15)
     # let frameworks run their validation
     try:
         await loc.evaluate("e => { e.dispatchEvent(new Event('change', {bubbles: true})); e.blur && e.blur(); }")
@@ -401,11 +436,11 @@ async def smart_select(page: Page, loc, value: str):
         return
     # custom dropdown: open it, then click the matching option
     await smart_click(page, loc)
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(0.3)
     if tag == "input":
         try:
-            await page.keyboard.type(value, delay=40)
-            await asyncio.sleep(0.8)
+            await page.keyboard.type(value, delay=20)
+            await asyncio.sleep(0.4)
         except Exception:  # noqa: BLE001
             pass
     exact = re.compile(rf"^\s*{re.escape(value)}\s*$", re.I)
@@ -433,7 +468,7 @@ async def do_action(page: Page, action: str, loc=None, value: str = "", seconds:
     elif action == "type":
         # Click then type key by key: works for OTP boxes that jump forward.
         await smart_click(page, loc)
-        await page.keyboard.type(value, delay=90)
+        await page.keyboard.type(value, delay=45)
     elif action == "select":
         await smart_select(page, loc, value)
     elif action == "check":
