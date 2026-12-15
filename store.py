@@ -33,6 +33,7 @@ DEFAULTS = {
     "gmail_address": "",          # main Gmail inbox for auto OTP reading
     "gmail_app_password": "",     # 16-char Gmail App Password (IMAP)
     "gmail_auto_otp": True,       # auto-read 6-digit verification codes from Gmail
+    "use_backup_emails": True,    # auto-pick from backup emails pool (Off = ask email & code manually)
     "id_photo_cooldowns": {},  # photo_id -> unix timestamp when 5-day cooldown ends
     "last_card": {},        # credit card details for age confirmation from the previous sign up
     "cards": [],            # saved credit cards (primary + backup cards)

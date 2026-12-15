@@ -62,11 +62,13 @@ def mask_proxy(raw: str) -> str:
 async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> Browser:
     args = [
         "--disable-blink-features=AutomationControlled",
+        "--incognito",
         "--no-first-run",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
         "--disable-default-apps",
+        "--disk-cache-size=0",
         "--mute-audio",
     ]
     if sys.platform.startswith("linux"):
@@ -80,11 +82,14 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
             "--renderer-process-limit=2",
         ])
     if proxy:
-        # Prevent WebRTC and local DNS leaks outside the proxy.
+        # Prevent WebRTC leaks outside the proxy.
         args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-        proxy_host = urlsplit(proxy.get("server", "")).hostname
-        if proxy_host:
-            args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {proxy_host}")
+        srv = str(proxy.get("server", ""))
+        proxy_host = urlsplit(srv).hostname
+        # Only add host-resolver-rules for SOCKS proxies (HTTP proxies already resolve DNS remotely,
+        # and Playwright's authenticated HTTP proxy forwarder uses 127.0.0.1).
+        if proxy_host and srv.lower().startswith("socks"):
+            args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1 , EXCLUDE {proxy_host}")
     kwargs = {
         "headless": headless,
         "args": args,
@@ -107,6 +112,8 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         "user_agent": USER_AGENT,
         "locale": "en-US",
         "reduced_motion": "reduce",
+        "service_workers": "block",
+        "permissions": [],
     }
     if timezone_id:
         ctx_kwargs["timezone_id"] = timezone_id
@@ -117,9 +124,12 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         ctx = await browser.new_context(**ctx_kwargs)
     page = await ctx.new_page()
     page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
+    async def _abort_media(route):
+        await route.abort()
+
     try:
         # Only intercept heavy font/media URLs instead of every single request (much faster!)
-        await page.route(re.compile(r"\.(woff2?|ttf|otf|eot|mp4|webm|mp3|wav|avi|mov)(\?.*)?$", re.I), lambda r: r.abort())
+        await page.route(re.compile(r"\.(woff2?|ttf|otf|eot|mp4|webm|mp3|wav|avi|mov)(\?.*)?$", re.I), _abort_media)
     except Exception:  # noqa: BLE001
         pass
     return page

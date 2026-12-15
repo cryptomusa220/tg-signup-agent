@@ -4,6 +4,7 @@ Start with:  python bot.py   (or the start scripts for Windows)
 """
 import asyncio
 import html
+import io
 import logging
 import os
 import platform
@@ -34,7 +35,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.9"
+VERSION = "4.0"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -276,7 +277,7 @@ def status_text() -> str:
         f"🛡 Verify mode: <b>{'🪪 ID Photo' if s.get('verify_method', 'id_photo') == 'id_photo' else '💳 Virtual Card'}</b>\n"
         f"🪪 ID Photos: {sum(1 for x in store.list_id_photos(s) if store.id_photo_cooldown_remaining(x, s) == 0)}/{len(store.list_id_photos(s))} ready (5d cooldown) | "
         f"💳 Cards: {sum(1 for c in store.list_cards(s) if store.card_cooldown_remaining(c, s) == 0)}/{len(store.list_cards(s))} ready (10d cooldown)\n"
-        f"📧 Backup Emails: {store.email_stats()['unused']} ready / {store.email_stats()['total']} total\n"
+        f"📧 Backup Emails: {'✅ On' if s.get('use_backup_emails', True) else '⏸ Off (manual)'} ({store.email_stats()['unused']} ready / {store.email_stats()['total']} total)\n"
         f"📬 Auto Gmail OTP: {'✅ On (' + esc(s['gmail_address']) + ')' if (s.get('gmail_address') and s.get('gmail_app_password') and s.get('gmail_auto_otp', True)) else ('⏸ Off' if s.get('gmail_address') else '❌ Not set')}\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
@@ -1227,8 +1228,10 @@ async def show_emails_menu(update, context, edit=True):
     if job and not job["task"].done():
         cur_email = job.get("email")
     upcoming = store.upcoming_emails(limit=3, current_email=cur_email)
+    use_pool = bool(store.get("use_backup_emails"))
     lines = [
         "📧 <b>Backup Emails</b>",
+        f"Mode: <b>{'✅ On (auto email + auto Gmail OTP)' if use_pool else '⏸ Off (ask new email & code manually)'}</b>",
         f"Ready (unused): <b>{st['unused']}</b> | Used: <b>{st['used']}</b> (✅ {st['completed']} completed, ❌ {st['incomplete']} incomplete)",
         "",
     ]
@@ -1239,6 +1242,7 @@ async def show_emails_menu(update, context, edit=True):
     else:
         lines.append("<i>No unused emails in queue. Tap <b>Add Emails</b> to upload a file or paste emails.</i>")
     rows = [
+        [B(f"🔄 Backup Emails: {'On' if use_pool else 'Off'}", callback_data="email:toggle")],
         [B("➕ Add Emails", callback_data="email:add"), B("🗑 Remove Emails", callback_data="email:rem")],
     ]
     if st["total"] > 0:
@@ -1304,7 +1308,7 @@ async def start_signup_flow(update, context, url: str | None = None):
     if url:
         store.set("last_url", url)
         context.user_data["su"]["url"] = url
-        next_em, rem = store.pop_next_email()
+        next_em, rem = store.pop_next_email() if s.get("use_backup_emails", True) else (None, -1)
         if next_em:
             context.user_data["su"]["email"] = next_em
             context.user_data["su"]["from_pool"] = True
@@ -1321,7 +1325,7 @@ async def start_signup_flow(update, context, url: str | None = None):
     elif s.get("auto_saved_details") and (s.get("last_url") or "").strip():
         last_url = s["last_url"].strip()
         context.user_data["su"]["url"] = last_url
-        next_em, rem = store.pop_next_email()
+        next_em, rem = store.pop_next_email() if s.get("use_backup_emails", True) else (None, -1)
         if next_em:
             context.user_data["su"]["email"] = next_em
             context.user_data["su"]["from_pool"] = True
@@ -1333,7 +1337,9 @@ async def start_signup_flow(update, context, url: str | None = None):
             await reply(
                 update,
                 f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
-                + f"📧 No unused backup emails left. Send an email address to start immediately (saved name, DOB, "
+                + ("📧 Send the email address to start immediately (saved name, DOB, "
+                   if not s.get("use_backup_emails", True)
+                   else "📧 No unused backup emails left. Send an email address to start immediately (saved name, DOB, ")
                 + f"{'ID photo' if s.get('verify_method', 'id_photo') == 'id_photo' else 'virtual card'} "
                 + "&amp; referral will be used automatically).",
                 M([[B("🔗 Change Site Link", callback_data="su:change_url")], [B("➕ Add Backup Emails", callback_data="email:add")]]),
@@ -1855,7 +1861,7 @@ async def run_job(app: Application, job: dict, su: dict):
             s_otp = store.load()
             g_addr = (s_otp.get("gmail_address") or "").strip()
             g_pwd = (s_otp.get("gmail_app_password") or "").strip()
-            if g_addr and g_pwd and s_otp.get("gmail_auto_otp", True):
+            if g_addr and g_pwd and s_otp.get("gmail_auto_otp", True) and s_otp.get("use_backup_emails", True):
                 await progress(f"📬 Checking Gmail for code sent to {su['email']} (up to 45s)…")
                 auto_code = await imap_otp.fetch_otp_code(
                     g_addr, g_pwd, su["email"], since_ts=job_started_at, timeout_seconds=45
@@ -2162,6 +2168,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "email:menu":
         ud["await"] = None
         await show_emails_menu(update, context, edit=True)
+    elif data == "email:toggle":
+        store.set("use_backup_emails", not store.get("use_backup_emails"))
+        await show_emails_menu(update, context, edit=True)
     elif data == "email:add":
         ud["await"] = "email_add"
         await reply(
@@ -2359,7 +2368,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         store.set("last_url", url)
         ud["su"]["url"] = url
-        next_em, rem = store.pop_next_email()
+        s_now = store.load()
+        next_em, rem = store.pop_next_email() if s_now.get("use_backup_emails", True) else (None, -1)
         if next_em:
             ud["su"]["email"] = next_em
             ud["su"]["from_pool"] = True
