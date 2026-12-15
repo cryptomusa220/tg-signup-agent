@@ -15,6 +15,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 RECIPES_DIR = DATA_DIR / "recipes"
 SHOTS_DIR = DATA_DIR / "screenshots"
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+ID_PHOTO_FILE = DATA_DIR / "id_photo.jpg"
 
 DEFAULTS = {
     "gemini_api_key": "",
@@ -24,12 +25,9 @@ DEFAULTS = {
     "active_proxy": None,   # index into proxies, or None for home internet
     "use_recipes": True,
     "last_profile": {},     # first/last name, date of birth from the previous sign up
-    "last_card": {},        # credit card details for age confirmation from the previous sign up
-    "cards": [],            # saved credit cards (primary + backup cards)
-    "card_cooldowns": {},   # card digits -> unix timestamp when 10-day cooldown ends
     "last_referral": "",    # referral / invite code from the previous sign up
     "last_url": "",         # site link from the previous sign up
-    "auto_saved_details": False,  # auto-fill saved name/dob/card/referral and start right after email
+    "auto_saved_details": False,  # auto-fill saved name/dob/id_photo/referral and start right after email
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
@@ -386,169 +384,33 @@ def remove_proxies(raws) -> int:
     save(data)
     return len(proxies) - len(data["proxies"])
 
-# ---------------------------------------------------------------- backup cards & 10-day cooldown
+# ---------------------------------------------------------------- saved ID photo
 
-CARD_COOLDOWN_SECONDS = 10 * 24 * 3600   # 10 days
-
-
-def card_key(card_or_num) -> str:
-    """Normalized digits-only identifier for a credit card."""
-    raw = card_or_num.get("card_number", "") if isinstance(card_or_num, dict) else str(card_or_num or "")
-    return re.sub(r"\D", "", str(raw))
-
-
-def _norm_card(card: dict) -> dict:
-    num = card_key(card)
-    out = {}
-    if num:
-        out["card_number"] = num
-    for k in ("card_expiry", "card_cvv", "zip_code"):
-        v = str(card.get(k) or "").strip()
-        if v:
-            out[k] = v
-    return out
+def save_id_photo(photo_bytes: bytes) -> str:
+    """Save the user's ID photo to disk (reused automatically in both upload slots)."""
+    _ensure_dirs()
+    with _lock:
+        tmp = ID_PHOTO_FILE.with_suffix(".tmp")
+        tmp.write_bytes(photo_bytes)
+        tmp.replace(ID_PHOTO_FILE)
+    return str(ID_PHOTO_FILE)
 
 
-def list_cards(data: dict | None = None) -> list[dict]:
-    """Return all saved cards (auto-including legacy last_card if cards list is empty)."""
-    data = load() if data is None else data
-    cards = [c for c in (data.get("cards") or []) if isinstance(c, dict) and card_key(c)]
-    if not cards:
-        last = data.get("last_card") or {}
-        if isinstance(last, dict) and card_key(last):
-            cards = [_norm_card(last)]
-    return cards
-
-
-def add_card(card: dict) -> tuple[bool, int]:
-    """Add or update a card in the saved cards list. Returns (is_new, total_cards)."""
-    norm = _norm_card(card)
-    k = card_key(norm)
-    if not k:
-        return False, len(list_cards())
-    data = load()
-    cards = list_cards(data)
-    is_new = True
-    for idx, existing in enumerate(cards):
-        if card_key(existing) == k:
-            cards[idx] = {**existing, **norm}
-            is_new = False
-            break
-    if is_new:
-        cards.append(norm)
-    data["cards"] = cards
-    if not card_key(data.get("last_card") or {}) or card_key(data.get("last_card") or {}) == k:
-        data["last_card"] = norm
-    save(data)
-    return is_new, len(cards)
-
-
-def remove_card(index: int) -> bool:
-    """Remove a card by 0-based index from saved cards and clean up its cooldown."""
-    data = load()
-    cards = list_cards(data)
-    if index < 0 or index >= len(cards):
-        return False
-    removed = cards.pop(index)
-    rk = card_key(removed)
-    data["cards"] = cards
-    cds = dict(data.get("card_cooldowns") or {})
-    cds.pop(rk, None)
-    data["card_cooldowns"] = cds
-    if card_key(data.get("last_card") or {}) == rk:
-        nxt = get_available_card(data=data)
-        data["last_card"] = nxt if nxt else (cards[0] if cards else {})
-    save(data)
-    return True
-
-
-def card_cooldown_remaining(card_or_num, data: dict | None = None, now: float | None = None) -> int:
-    """Seconds remaining in 10-day cooldown for a card, or 0 if ready."""
-    k = card_key(card_or_num)
-    if not k:
-        return 0
-    data = load() if data is None else data
-    until = (data.get("card_cooldowns") or {}).get(k)
-    if not until:
-        return 0
-    rem = int(until - (time.time() if now is None else now))
-    return rem if rem > 0 else 0
-
-
-def set_card_cooldown(card_or_num, seconds: int = CARD_COOLDOWN_SECONDS) -> None:
-    """Put a card on cooldown (default 10 days) while keeping it saved in the card pool."""
-    k = card_key(card_or_num)
-    if not k or seconds <= 0:
-        return
-    now = time.time()
-    data = load()
-    cards = list_cards(data)
-    # Keep failed card saved in cards list so it stays as a backup after cooldown expires
-    if isinstance(card_or_num, dict) and not any(card_key(c) == k for c in cards):
-        cards.append(_norm_card(card_or_num))
-    data["cards"] = cards
-    valid_keys = {card_key(c) for c in cards}
-    cds = {ck: ts for ck, ts in (data.get("card_cooldowns") or {}).items()
-           if ts > now and ck in valid_keys}
-    cds[k] = now + seconds
-    data["card_cooldowns"] = cds
-    save(data)
-
-
-def clear_card_cooldown(card_or_num) -> None:
-    """Remove cooldown from a card."""
-    k = card_key(card_or_num)
-    if not k:
-        return
-    data = load()
-    cds = dict(data.get("card_cooldowns") or {})
-    if k in cds:
-        cds.pop(k, None)
-        data["card_cooldowns"] = cds
-        save(data)
-
-
-def clear_all_card_cooldowns() -> int:
-    """Clear cooldowns from all saved cards. Returns how many were cleared."""
-    data = load()
-    cds = data.get("card_cooldowns") or {}
-    count = len(cds)
-    if count:
-        data["card_cooldowns"] = {}
-        save(data)
-    return count
-
-
-def get_available_card(exclude_keys=None, data: dict | None = None) -> dict | None:
-    """Return the first saved card not on cooldown (preferring last_card if it is ready)."""
-    data = load() if data is None else data
-    cards = list_cards(data)
-    if not cards:
-        return None
-    excl = {card_key(x) for x in (exclude_keys or ())}
-    now = time.time()
-    last_k = card_key(data.get("last_card") or {})
-    # Prefer the currently selected/last card if it's ready and not excluded
-    ordered = sorted(cards, key=lambda c: 0 if card_key(c) == last_k else 1)
-    for c in ordered:
-        ck = card_key(c)
-        if ck in excl:
-            continue
-        if card_cooldown_remaining(ck, data, now) == 0:
-            return dict(c)
+def get_id_photo_path() -> str | None:
+    """Return the path to the saved ID photo if it exists, otherwise None."""
+    if ID_PHOTO_FILE.exists() and ID_PHOTO_FILE.stat().st_size > 0:
+        return str(ID_PHOTO_FILE)
     return None
 
 
-def next_backup_card(failed_card: dict, cooldown_seconds: int = CARD_COOLDOWN_SECONDS,
-                     exclude_keys=None) -> dict | None:
-    """Put failed_card on 10-day cooldown (keeping it saved) and return the next ready backup card."""
-    fk = card_key(failed_card)
-    if fk:
-        set_card_cooldown(failed_card, cooldown_seconds)
-    excl = {card_key(x) for x in (exclude_keys or ())}
-    if fk:
-        excl.add(fk)
-    nxt = get_available_card(exclude_keys=excl)
-    if nxt:
-        set("last_card", nxt)
-    return nxt
+def has_id_photo() -> bool:
+    return get_id_photo_path() is not None
+
+
+def delete_id_photo() -> bool:
+    """Delete the saved ID photo from disk. Returns True if a file was removed."""
+    with _lock:
+        if ID_PHOTO_FILE.exists():
+            ID_PHOTO_FILE.unlink()
+            return True
+    return False

@@ -25,49 +25,18 @@ ProgressFn = Callable[[str], Awaitable[None]]
 PhotoFn = Callable[[bytes, str], Awaitable[None]]
 ThinkFn = Callable[[str, list], Awaitable[dict]]       # (system, parts) -> json
 
-ELEMENT_ACTIONS = {"click", "fill", "type", "select", "check"}
+ELEMENT_ACTIONS = {"click", "fill", "type", "select", "check", "upload"}
 PAGE_ACTIONS = {"press", "scroll", "goto", "wait"}
 TERMINAL = {"done", "fail", "ask_user"}
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 MAX_BATCH = 8
 OPTIONAL_NAME_KEYS = {"first_name", "last_name", "name"}
-OPTIONAL_CARD_KEYS = {
-    "card_number", "card_expiry", "card_expiry_full",
-    "card_exp_month", "card_exp_month_plain", "card_exp_year", "card_exp_year_full",
-    "card_cvv", "zip_code",
-}
 WAITLIST_RE = re.compile(r"\bwait\s*list\b", re.I)
-CARD_ERROR_RE = re.compile(
-    r"(card\s+(was\s+)?(declined|invalid|rejected|expired|not\s+supported|couldn['’]?t|could\s+not|cannot|failed)"
-    r"|declined"
-    r"|invalid\s+(card|number|expir|cvv|cvc|security|zip|postal)"
-    r"|unable\s+to\s+(verify|process|charge|authorize)"
-    r"|try\s+(adding\s+)?(a\s+)?(different|another)\s+card"
-    r"|double[-\s]check\s+your\s+card"
-    r"|payment\s+(failed|declined|error|method)"
-    r"|couldn['’]?t\s+verify|could\s+not\s+verify|verification\s+failed"
-    r"|something\s+went\s+wrong)",
-    re.I,
-)
 
 
 class _WaitlistStop(Exception):
     """Internal signal to immediately cancel a sign up when a waitlist page appears."""
 
-
-CARD_SUCCESS_RE = re.compile(
-    r"(payment\s+successful|card\s+(verified|confirmed|accepted|approved)|age\s+verified|verification\s+(successful|complete))",
-    re.I,
-)
-MAX_CARD_ATTEMPTS_PER_RUN = 3
-TOO_MANY_ATTEMPTS_RE = re.compile(
-    r"(too\s+many\s+(failed\s+)?(attempts|tries|requests)|try\s+again\s+later|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded))",
-    re.I,
-)
-
-
-class _CardExhausted(Exception):
-    """Internal signal when a credit card fails and no non-cooldown backup cards remain."""
 
 ACTION_LABEL = {
     "click": "Clicking",
@@ -75,6 +44,7 @@ ACTION_LABEL = {
     "type": "Typing",
     "select": "Selecting",
     "check": "Ticking",
+    "upload": "Uploading photo",
     "press": "Pressing key",
     "scroll": "Scrolling",
     "goto": "Opening link",
@@ -98,6 +68,7 @@ Each action is one of:
  {"action": "fill",   "id": N, "value": "..."}     type into a text/email/password/date input
  {"action": "type",   "id": N, "value": "..."}     click then type key by key (split OTP boxes)
  {"action": "select", "id": N, "value": "..."}     pick an option in a <select> or a custom dropdown
+ {"action": "upload", "id": N, "value": "{{id_photo}}"}  upload a saved image to a file input or upload button
  {"action": "check",  "id": N}                     tick a checkbox/radio
  {"action": "click",  "id": N}                     click a button/link/element
  {"action": "press",  "value": "Enter"}            press a key
@@ -117,9 +88,7 @@ EFFICIENCY RULES
 
 DATA RULES
 - Never type personal data literally. Use placeholders: {{email}}, {{password}}, {{code}},
-  {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}, {{card_number}}, {{card_expiry}} (MM/YY),
-  {{card_expiry_full}} (MM/YYYY), {{card_exp_month}} (MM), {{card_exp_month_plain}} (M),
-  {{card_exp_year}} (YY), {{card_exp_year_full}} (YYYY), {{card_cvv}}, {{zip_code}}, {{referral_code}}.
+  {{first_name}}, {{last_name}}, {{name}}, {{username}}, {{phone}}, {{id_photo}}, {{referral_code}}.
 - Date of birth: {{dob_day}} (08), {{dob_day_plain}} (8), {{dob_month}} (08), {{dob_month_plain}} (8),
   {{dob_month_name}} (August), {{dob_month_short}} (Aug), {{dob_year}}, {{dob_iso}} (YYYY-MM-DD, for
   <input type=date>), {{dob}} (DD/MM/YYYY), {{dob_us}} (MM/DD/YYYY). Look at the options="..." of each
@@ -150,10 +119,16 @@ SITE RULES
   only the fields visible on the current page and click "Confirm" (or "Continue"); never fail just because
   a name field is absent.
 - Age confirmation ("Confirm your age"): ONLY IF a "Confirm your age" page appears (showing "Upload ID photos"
-  and "Use a credit card"), click "Use a credit card". On the card form, fill "Credit card number" with
-  {{card_number}}, "MM/YY" with {{card_expiry}} (or separate month/year fields if shown), "CVV" with {{card_cvv}},
-  leave the country dropdown ("United States") unchanged, fill "ZIP code" with {{zip_code}}, and click "Confirm".
-  If no "Confirm your age" page appears, do NOT look for or click any credit card option — continue normally.
+  on the left and "Use a credit card" on the right):
+  1. NEVER click "Use a credit card". Always click "Upload ID photos" (the left option).
+  2. On the next screen where 2 ID options are shown, select the FIRST option, then click "Continue".
+  3. On the photo upload screen (asking for 2 photos, e.g. front and back of ID), use the "upload" action
+     with value "{{id_photo}}" on BOTH photo upload slots/buttons (use the exact same {{id_photo}} for both),
+     then click "Continue".
+  4. After clicking "Continue" to submit the ID photos, the site takes 30 to 60 seconds to process before
+     the next "Continue" button appears. If it is still processing/loading, use {"action": "wait", "seconds": 15}
+     until the "Continue" button is visible and enabled, then click "Continue" and continue normally.
+  If no "Confirm your age" page appears, do NOT look for or click any ID upload option — continue normally.
 - Welcome / Get started screen: if a welcome/terms screen appears with a blue "Continue" button at the bottom,
   click "Continue" to enter the main app/home page.
 - Tick required terms/privacy boxes. Leave marketing/newsletter boxes unticked.
@@ -211,7 +186,6 @@ class SignupJob:
         self.history: list[str] = []
         self.steps: list[dict] = []
         self.page = None
-        self._tried_card_keys: set[str] = set()
         self.notify_photo = notify_photo
 
     # ------------------------------------------------------------ data
@@ -224,9 +198,6 @@ class SignupJob:
             answer = (await self.ask(q, secret)).strip()
             if key == "dob" and not pf.parse_dob(answer):
                 q = "That date was not recognized.\n" + pf.EXAMPLES["dob"]
-                continue
-            if key == "card_expiry" and not pf.parse_card_expiry(answer):
-                q = "That expiry date was not recognized.\n" + pf.EXAMPLES["card_expiry"]
                 continue
             self.data[key] = answer
             pf.derive(self.data)
@@ -241,8 +212,6 @@ class SignupJob:
                 continue
             if k.startswith("dob"):
                 await self._ask_key("dob")
-            elif k.startswith("card_exp"):
-                await self._ask_key("card_expiry")
             elif k == "name" and not self.data.get("first_name"):
                 await self._ask_key("first_name")
                 await self._ask_key("last_name")
@@ -255,13 +224,11 @@ class SignupJob:
     def _known_data(self) -> str:
         out = []
         for k in sorted(self.data):
-            if k.startswith("dob_") or k.startswith("card_exp"):
+            if k.startswith("dob_"):
                 continue
             out.append(f"{k}=(provided)" if k in pf.SECRET_KEYS else f"{k}={self.data[k]}")
         if "dob" in self.data:
             out.append("dob_* placeholders available")
-        if "card_expiry" in self.data:
-            out.append("card_expiry/card_exp_* placeholders available")
         return ", ".join(out)
 
     async def _auto_advanced(self, before: str) -> bool:
@@ -303,268 +270,58 @@ class SignupJob:
             pass
         return False
 
-    # ------------------------------------------------------------ backup card failover
+    # ------------------------------------------------------------ ID photo verification wait
 
-    @staticmethod
-    def _is_card_input_step(st: dict) -> bool:
-        if st.get("action") not in ("fill", "type", "select"):
-            return False
-        keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(str(st.get("value", "")))}
-        return bool(keys) and keys <= OPTIONAL_CARD_KEYS
+    async def _wait_after_id_upload(self, before_sig: str, before_url: str) -> bool:
+        """Hold 30-60s+ after submitting ID photos until the post-verification Continue button appears."""
+        is_slow = sys.platform.startswith("linux")
+        max_wait = 90.0 if is_slow else 75.0
+        await self.progress("⏳ ID photos submitted — waiting 30–60s for Continue button…")
+        start = time.monotonic()
+        deadline = start + max_wait
+        notified_30 = False
 
-    def _current_card_dict(self) -> dict:
-        return {k: self.data[k] for k in ("card_number", "card_expiry", "card_cvv", "zip_code") if self.data.get(k)}
-
-    def _apply_card(self, card: dict) -> None:
-        for k in list(OPTIONAL_CARD_KEYS):
-            self.data.pop(k, None)
-        for k in ("card_number", "card_expiry", "card_cvv", "zip_code"):
-            if card.get(k):
-                self.data[k] = card[k]
-        pf.derive(self.data)
-
-    async def _card_inputs_visible(self) -> bool:
-        for sel in (
-            'input[placeholder*="card" i]',
-            'input[placeholder*="CVV" i]',
-            'input[placeholder*="MM/YY" i]',
-            'input[name*="card" i]',
-        ):
+        # Give the upload submission a moment to start processing
+        await asyncio.sleep(5.0)
+        while time.monotonic() < deadline:
+            if await self._page_is_waitlist():
+                raise _WaitlistStop()
+            elapsed = time.monotonic() - start
+            if not notified_30 and elapsed >= 30.0:
+                notified_30 = True
+                await self.progress("⏳ Still holding for verification (30s)…")
             try:
-                if await self.page.locator(sel).first.is_visible(timeout=400):
-                    return True
-            except Exception:  # noqa: BLE001
-                continue
-        return False
-
-    async def _wait_card_confirm_failed(self, before_sig: str, before_url: str) -> bool:
-        """After clicking Confirm on a card form, wait up to ~12s. Return True ONLY if card failed."""
-        for _ in range(15):
-            await asyncio.sleep(0.8)
-            try:
-                body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
-            except Exception:  # noqa: BLE001
-                body = ""
-            if CARD_SUCCESS_RE.search(body or ""):
-                # Wait briefly for the post-payment redirect (e.g. to "Get started...") before next step
-                for _ in range(8):
-                    await asyncio.sleep(0.6)
-                    if not await self._card_inputs_visible():
-                        break
-                await br.settle(self.page)
-                return False
-            if CARD_ERROR_RE.search(body or ""):
-                return True
-            still_on_card = await self._card_inputs_visible()
-            if not still_on_card:
+                sig = await br.page_signature(self.page)
                 cur_url = getattr(self.page, "url", "") or ""
-                if cur_url != before_url or await br.page_signature(self.page) != before_sig:
-                    await br.settle(self.page)
-                    return False
-        try:
-            body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
-            if CARD_SUCCESS_RE.search(body or ""):
-                await br.settle(self.page)
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-        return await self._card_inputs_visible()
-
-    async def _click_card_confirm(self, confirm_locator: dict | None) -> None:
-        specs = ([confirm_locator] if confirm_locator else []) + [
-            {"tag": "button", "text": "Confirm"},
-            {"tag": "button", "text": "Continue"},
-            {"tag": "button", "text": "Submit"},
-            {"css": 'button[type="submit"]'},
-        ]
-        for spec in specs:
-            try:
-                btn = await br.resolve(self.page, spec, timeout=2500)
-                await br.do_action(self.page, "click", btn)
-                return
-            except Exception:  # noqa: BLE001
-                continue
-        raise RuntimeError("Could not find the Confirm button on the credit card page")
-
-    async def _send_card_shot(self, caption: str) -> None:
-        if not self.notify_photo:
-            return
-        shot = await self._shot()
-        if shot:
-            try:
-                await self.notify_photo(shot, caption)
-            except Exception:  # noqa: BLE001
-                pass
-
-    async def _page_too_many_attempts(self) -> bool:
-        try:
-            body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
-            return bool(TOO_MANY_ATTEMPTS_RE.search(body or ""))
-        except Exception:  # noqa: BLE001
-            return False
-
-    async def _dismiss_card_error_modal(self) -> None:
-        """Close any popup modal (e.g. 'Couldn't verify card info' with 'OK' button) blocking the card form."""
-        for spec in (
-            {"tag": "button", "text": "OK"},
-            {"role": "button", "text": "OK"},
-            {"tag": "button", "text": "Ok"},
-            {"tag": "button", "text": "Close"},
-            {"css": 'button[aria-label*="close" i]'},
-        ):
-            try:
-                btn = await br.resolve(self.page, spec, timeout=1200)
-                await br.do_action(self.page, "click", btn)
-                await asyncio.sleep(0.6)
-                return
-            except Exception:  # noqa: BLE001
-                continue
-        try:
-            await self.page.keyboard.press("Escape")
-            await asyncio.sleep(0.4)
-        except Exception:  # noqa: BLE001
-            pass
-
-    async def _clear_and_fill(self, loc, value: str, action: str = "fill") -> None:
-        """Reliably clear an existing input (formatted card/expiry/CVV/ZIP) and enter the new value."""
-        try:
-            await loc.click(timeout=3000)
-            await loc.press("Control+a", timeout=1500)
-            await loc.press("Backspace", timeout=1500)
-        except Exception:  # noqa: BLE001
-            pass
-        await br.do_action(self.page, action, loc, value)
-
-    async def _refill_card_fields(self, card_steps: list[dict]) -> bool:
-        """Clear and refill card number, expiry, CVV, and ZIP code. Returns True only if card number was filled."""
-        filled_keys: set[str] = set()
-        # First try recorded step locators
-        for cst in card_steps:
-            tpl = str(cst.get("value", ""))
-            keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(tpl)}
-            try:
-                val = await self._value(tpl)
-                loc = await br.resolve(self.page, cst["locator"], timeout=3500)
-                await self._clear_and_fill(loc, val, cst.get("action", "fill"))
-                filled_keys |= keys
-            except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
+                file_cnt = await self.page.locator('input[type="file"]').count()
+                changed = (sig != before_sig) or (cur_url != before_url) or (file_cnt == 0)
+                if changed:
+                    body_low = (await self.page.inner_text("body", timeout=1000)).lower()
+                    # Check if we already reached welcome/home/redeem screen
+                    if any(k in body_low for k in ("get started", "redeem invite code")):
+                        await asyncio.sleep(1.5)
+                        return True
+                    # Look for an enabled, visible Continue button after upload processing finishes
+                    btns = self.page.locator("button, [role=button]").filter(
+                        has_text=re.compile(r"^\s*continue\s*$", re.I)
+                    )
+                    cnt = await btns.count()
+                    for idx in range(cnt):
+                        b = btns.nth(idx)
+                        if await b.is_visible() and await b.is_enabled():
+                            # Make sure we are no longer on the same photo-upload screen
+                            still_upload = file_cnt >= 2 and sig == before_sig
+                            if not still_upload:
+                                await self.progress(f"✅ Continue button appeared ({int(elapsed)}s)!")
+                                await asyncio.sleep(1.2)
+                                return True
+            except _WaitlistStop:
                 raise
             except Exception:  # noqa: BLE001
-                continue
-
-        # Fallback by standard placeholder for any missing card field (number, MM/YY, CVV, ZIP)
-        fallbacks = [
-            ("card_number", "{{card_number}}", [
-                {"placeholder": "Credit card number"},
-                {"css": 'input[placeholder*="card" i]'},
-            ]),
-            ("card_expiry", "{{card_expiry}}", [
-                {"placeholder": "MM/YY"},
-                {"css": 'input[placeholder*="MM/YY" i]'},
-                {"css": 'input[placeholder*="exp" i]'},
-            ]),
-            ("card_cvv", "{{card_cvv}}", [
-                {"placeholder": "CVV"},
-                {"css": 'input[placeholder*="CVV" i]'},
-                {"css": 'input[placeholder*="CVC" i]'},
-            ]),
-            ("zip_code", "{{zip_code}}", [
-                {"placeholder": "ZIP code"},
-                {"css": 'input[placeholder*="ZIP" i]'},
-                {"css": 'input[placeholder*="postal" i]'},
-            ]),
-        ]
-        for key, tpl, specs in fallbacks:
-            if key in filled_keys or not self.data.get(key):
-                continue
-            for spec in specs:
-                try:
-                    loc = await br.resolve(self.page, spec, timeout=2000)
-                    await self._clear_and_fill(loc, await self._value(tpl), "fill")
-                    filled_keys.add(key)
-                    break
-                except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
-                    raise
-                except Exception:  # noqa: BLE001
-                    continue
-        return "card_number" in filled_keys
-
-    async def _try_backup_cards(self, card_steps: list[dict], confirm_locator: dict | None) -> bool:
-        """Send instant screenshot on each card failure, cap at 3 cards/run, and 10-day cooldown failed cards."""
-        attempt = 0
-        while True:
-            attempt += 1
-            cur = self._current_card_dict()
-            cur_k = store.card_key(cur)
-            cur_mask = pf.mask_card(cur.get("card_number", "")) or "current card"
-            if cur_k:
-                self._tried_card_keys.add(cur_k)
-
-            # Check if the site hit a "too many attempts" account limit before burning more cards
-            if await self._page_too_many_attempts():
-                await self._send_card_shot(
-                    f"⛔ Card #{attempt} ({cur_mask}): Too many attempts on this account — stopping to protect remaining cards."
-                )
-                await self.progress(
-                    f"⛔ Too many card attempts on this account ({cur_mask}) — stopped to protect remaining cards."
-                )
-                raise _CardExhausted("Stopped: too many card attempts on this account.")
-
-            # Put this failed card on 10-day cooldown (keeping it saved in pool)
-            store.set_card_cooldown(cur, store.CARD_COOLDOWN_SECONDS)
-
-            # Send instant screenshot for each of the first 3 failed cards so user sees the exact reason
-            if attempt >= MAX_CARD_ATTEMPTS_PER_RUN:
-                await self._send_card_shot(
-                    f"💳 Card #{attempt}/{MAX_CARD_ATTEMPTS_PER_RUN} ({cur_mask}) failed → 10-day cooldown. "
-                    f"Stopped to protect remaining backup cards."
-                )
-                await self.progress(
-                    f"⛔ Card #{attempt} ({cur_mask}) failed (10-day cooldown). "
-                    f"Reached max {MAX_CARD_ATTEMPTS_PER_RUN} card attempts for this account — stopping."
-                )
-                raise _CardExhausted(
-                    f"Stopped after {MAX_CARD_ATTEMPTS_PER_RUN} failed cards on this account (remaining backup cards kept safe)."
-                )
-
-            await self._send_card_shot(
-                f"💳 Card #{attempt}/{MAX_CARD_ATTEMPTS_PER_RUN} ({cur_mask}) failed → 10-day cooldown. Trying next backup card…"
-            )
-
-            nxt = store.get_available_card(exclude_keys=self._tried_card_keys)
-            if not nxt:
-                await self.progress(
-                    f"⛔ Card {cur_mask} failed (placed on 10-day cooldown). No backup cards available."
-                )
-                raise _CardExhausted(
-                    f"Stopped: card {cur_mask} failed (10-day cooldown) and no backup cards are available."
-                )
-            store.set("last_card", nxt)
-            nxt_mask = pf.mask_card(nxt.get("card_number", "")) or "backup card"
-            await self.progress(
-                f"💳 Card #{attempt} ({cur_mask}) failed → 10-day cooldown. Switching to backup card {nxt_mask}…"
-            )
-            # 1) Dismiss the error popup modal (e.g. "Couldn't verify card info" -> click OK) BEFORE touching inputs!
-            await self._dismiss_card_error_modal()
-
-            # 2) Apply backup card data and clear+fill ALL 4 fields (number, expiry, CVV, ZIP)
-            self._apply_card(nxt)
-            self.history.append(f"(card failover) {cur_mask} -> 10d cooldown; trying backup {nxt_mask}")
-            filled_ok = await self._refill_card_fields(card_steps)
-            if not filled_ok:
-                await self.progress(
-                    f"⚠️ Could not refill card form for backup {nxt_mask} — stopping without penalizing backup card."
-                )
-                raise _CardExhausted(
-                    f"Stopped: could not refill card fields for backup {nxt_mask} (backup card kept ready)."
-                )
-            before_sig = await br.page_signature(self.page)
-            before_url = getattr(self.page, "url", "") or ""
-            await self._click_card_confirm(confirm_locator)
-            if not await self._wait_card_confirm_failed(before_sig, before_url):
-                await self.progress(f"✅ Backup card {nxt_mask} accepted!")
-                self.history.append(f"(card failover) backup {nxt_mask} accepted")
-                return True
+                pass
+            await asyncio.sleep(2.5)
+        await self.progress("⚠️ 60s+ wait finished — checking page to continue…")
+        return False
 
     # ------------------------------------------------------------ recipe replay
 
@@ -576,14 +333,13 @@ class SignupJob:
         return bool(keys) and keys <= OPTIONAL_NAME_KEYS
 
     @staticmethod
-    def _is_optional_card_step(st: dict) -> bool:
+    def _is_optional_id_step(st: dict) -> bool:
         a = st.get("action")
-        if a in ("fill", "type", "select"):
-            keys = {pf.norm_key(k) for k in PLACEHOLDER.findall(str(st.get("value", "")))}
-            return bool(keys) and keys <= OPTIONAL_CARD_KEYS
+        if a == "upload":
+            return True
         if a == "click":
             txt = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".lower()
-            return "credit card" in txt
+            return "upload id" in txt
         return False
 
     @staticmethod
@@ -621,7 +377,7 @@ class SignupJob:
                 )
                 if dup_idx is not None:
                     has_form_progress = any(
-                        x.get("action") in ("ask_user", "fill", "type", "select")
+                        x.get("action") in ("ask_user", "fill", "type", "select", "upload")
                         for x in cleaned[dup_idx:]
                     )
                     if not has_form_progress:
@@ -661,7 +417,7 @@ class SignupJob:
                 loc = first_loc if idx == 0 else await br.resolve(self.page, dst["locator"], timeout=2000)
                 await br.do_action(self.page, dst["action"], loc, await self._value(dst.get("value", "")))
                 self.history.append(f"(recipe) deferred {dst['action']} {dst.get('desc', '')} -> ok")
-            except (asyncio.CancelledError, _WaitlistStop, _CardExhausted):
+            except (asyncio.CancelledError, _WaitlistStop):
                 raise
             except Exception:  # noqa: BLE001
                 continue
@@ -732,10 +488,11 @@ class SignupJob:
         misses, skip_click = 0, False
         deferred_names: list[dict] = []
         only_skipped_names = False
-        skip_card_section = False
-        entered_card_page = False
+        skip_id_section = False
+        entered_id_page = False
+        uploaded_id_on_page = False
+        just_submitted_id = False
         done_sigs: set[str] = set()
-        card_steps_on_page: list[dict] = []
 
         while step_pos < len(steps):
             st = steps[step_pos]
@@ -744,19 +501,23 @@ class SignupJob:
             skip_this = skip_click and a == "click"
             skip_click = False          # only the step right after the code can be skipped
             is_opt_name = self._is_optional_name_step(st)
-            is_opt_card = self._is_optional_card_step(st)
+            is_opt_id = self._is_optional_id_step(st)
 
-            if skip_card_section:
-                if is_opt_card:
-                    self.history.append(f"(recipe) skipped optional card step '{st.get('desc', '')}'")
+            if skip_id_section:
+                if is_opt_id:
+                    self.history.append(f"(recipe) skipped optional ID step '{st.get('desc', '')}'")
                     step_pos += 1
                     continue
                 if a == "click":
-                    self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent card page")
-                    skip_card_section = False
-                    step_pos += 1
-                    continue
-                skip_card_section = False
+                    txt_low = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".lower()
+                    if any(k in txt_low for k in ("setting", "redeem", "invite")):
+                        skip_id_section = False
+                    else:
+                        self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent ID page")
+                        step_pos += 1
+                        continue
+                else:
+                    skip_id_section = False
 
             if a == "click" and only_skipped_names:
                 self.history.append(f"(recipe) skipped '{st.get('desc', 'click')}' for absent name page")
@@ -775,10 +536,10 @@ class SignupJob:
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
                     is_slow = sys.platform.startswith("linux")
-                    is_card_choice = is_opt_card and a == "click"
-                    if is_card_choice:
-                        # Wait patiently for "Use a credit card" to load (up to 10s PC / 16s Phone),
-                        # but exit early ONLY if the Welcome "Continue" screen appeared instead!
+                    is_id_choice = is_opt_id and a == "click"
+                    if is_id_choice:
+                        # Wait patiently for "Upload ID photos" to load (up to 10s PC / 16s Phone),
+                        # but exit early ONLY if the Welcome/Home screen appeared instead!
                         loc = None
                         deadline = time.monotonic() + (16.0 if is_slow else 10.0)
                         while time.monotonic() < deadline:
@@ -787,45 +548,48 @@ class SignupJob:
                                 break
                             except Exception:  # noqa: BLE001
                                 pass
-                            # Check if the site genuinely skipped age verification and went straight to Welcome/Home
                             try:
                                 body_txt = (await self.page.inner_text("body", timeout=800)).lower()
-                                if "use a credit card" not in body_txt and (
+                                if "upload id" not in body_txt and (
                                     "get started" in body_txt or "redeem invite code" in body_txt
                                 ):
                                     break
                             except Exception:  # noqa: BLE001
                                 pass
                         if loc is None:
-                            raise TimeoutError("Use a credit card did not appear on this run")
+                            raise TimeoutError("Upload ID photos did not appear on this run")
                     elif is_opt_name:
                         timeout = 4000 if is_slow else 2500
                         loc = await br.resolve(self.page, st["locator"], timeout=timeout)
-                    elif is_opt_card and not entered_card_page:
+                    elif is_opt_id and not entered_id_page:
                         timeout = 8000 if is_slow else 5000
+                        loc = await br.resolve(self.page, st["locator"], timeout=timeout, attached_ok=(a == "upload"))
+                    elif just_submitted_id and a == "click":
+                        timeout = 70000 if is_slow else 60000
                         loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     else:
                         timeout = 20000 if is_slow else 12000
-                        loc = await br.resolve(self.page, st["locator"], timeout=timeout)
+                        loc = await br.resolve(self.page, st["locator"], timeout=timeout, attached_ok=(a == "upload"))
                     before = await br.page_signature(self.page)
                     before_url = getattr(self.page, "url", "") or ""
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
                     only_skipped_names = False
-                    if is_opt_card and a == "click":
-                        entered_card_page = True
+                    just_submitted_id = False
+                    if is_opt_id and a == "click":
+                        entered_id_page = True
+                    if a == "upload":
+                        entered_id_page = True
+                        uploaded_id_on_page = True
                     done_sigs.add(f"{a}|{st.get('locator')}|{st.get('value', '')}")
-                    if self._is_card_input_step(st):
-                        card_steps_on_page = [x for x in card_steps_on_page if x.get("locator") != st.get("locator")]
-                        card_steps_on_page.append(st)
                     if "{{code}}" in str(st.get("value", "")).replace(" ", ""):
                         skip_click = await self._auto_advanced(before)
                         if skip_click and await self._page_is_waitlist():
                             raise _WaitlistStop()
                     if a == "click":
-                        if card_steps_on_page:
-                            if await self._wait_card_confirm_failed(before, before_url):
-                                await self._try_backup_cards(card_steps_on_page, st.get("locator"))
-                            card_steps_on_page.clear()
+                        if uploaded_id_on_page:
+                            uploaded_id_on_page = False
+                            just_submitted_id = True
+                            await self._wait_after_id_upload(before, before_url)
                         if await self._page_is_waitlist():
                             raise _WaitlistStop()
                         if deferred_names:
@@ -851,20 +615,20 @@ class SignupJob:
                         steps = variants[cur_idx]
                         deferred_names.clear()
                         only_skipped_names = False
-                        skip_card_section = False
+                        skip_id_section = False
                         await self.progress(f"🔀 Switched to saved flow {cur_idx + 1} (step {step_pos + 1}/{len(steps)})")
                         self.history.append(f"(recipe) switched to saved variant {cur_idx + 1} at step {step_pos + 1}")
                         continue
-                # 2. Optional name / card fallbacks
+                # 2. Optional name / ID fallbacks
                 if is_opt_name:
                     deferred_names.append(st)
                     only_skipped_names = True
                     self.history.append(f"(recipe) skipped absent name field '{st.get('desc', '')}'")
                     step_pos += 1
                     continue
-                if is_opt_card and not entered_card_page:
-                    skip_card_section = True
-                    self.history.append(f"(recipe) skipped absent card step '{st.get('desc', '')}'")
+                if is_opt_id and not entered_id_page:
+                    skip_id_section = True
+                    self.history.append(f"(recipe) skipped absent ID step '{st.get('desc', '')}'")
                     step_pos += 1
                     continue
                 # 3. A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once,
@@ -908,7 +672,7 @@ class SignupJob:
 
     async def _ai_loop(self) -> Result:
         failed_turns = 0
-        ai_card_steps: list[dict] = []
+        ai_uploaded_id = False
         for step in range(1, self.max_steps + 1):
             snap = await br.snapshot(self.page)
             if self._is_waitlist_text(snap.get("text", ""), snap.get("title", ""), snap.get("url", "")):
@@ -980,14 +744,13 @@ class SignupJob:
                         rec_step = {"action": action, "locator": br.locator_spec(el),
                                     "value": template, "desc": what, "_changed": changed}
                         turn_steps.append(rec_step)
-                        if self._is_card_input_step(rec_step):
-                            ai_card_steps = [x for x in ai_card_steps if x.get("locator") != rec_step["locator"]]
-                            ai_card_steps.append({k: v for k, v in rec_step.items() if not k.startswith("_")})
-                        if action == "click" and ai_card_steps:
-                            if await self._wait_card_confirm_failed(before, before_url):
-                                await self._try_backup_cards(ai_card_steps, rec_step["locator"])
-                                rec_step["_changed"] = True
-                            ai_card_steps.clear()
+                        if action == "upload":
+                            ai_uploaded_id = True
+                            rec_step["_changed"] = True
+                        if action == "click" and ai_uploaded_id:
+                            ai_uploaded_id = False
+                            await self._wait_after_id_upload(before, before_url)
+                            rec_step["_changed"] = True
                         if "{{code}}" in template.replace(" ", "") and await self._auto_advanced(before):
                             self.history.append(f"T{step}.{n} {action} code -> ok, the site continued "
                                                 "automatically (no Continue click needed)")
@@ -1007,8 +770,9 @@ class SignupJob:
                                         f"value='{template}' -> ok")
                 except asyncio.CancelledError:
                     raise
-                except _CardExhausted as ce:
-                    return await self._finish(False, str(ce))
+                except _WaitlistStop:
+                    await self.progress("⛔ Waitlist detected — stopping immediately.")
+                    return await self._finish(False, "Stopped: waitlist page shown.")
                 except Exception as e:  # noqa: BLE001
                     turn_errors += 1
                     self.history.append(f"T{step}.{n} {action} [{act.get('id', '')}] '{what}' "
@@ -1063,10 +827,6 @@ class SignupJob:
                 except _WaitlistStop:
                     await self.progress("⛔ Waitlist detected — stopping immediately.")
                     res = await self._finish(False, "Stopped: waitlist page shown.")
-                    res.used_recipe = True
-                    return res
-                except _CardExhausted as ce:
-                    res = await self._finish(False, str(ce))
                     res.used_recipe = True
                     return res
                 if replayed_ok:

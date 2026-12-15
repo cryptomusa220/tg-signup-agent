@@ -33,7 +33,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "2.9"
+VERSION = "3.0"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -61,8 +61,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-CARD_FIELDS = ("card_number", "card_expiry", "card_exp_month", "card_exp_year", "card_cvv", "zip_code")
-PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone", "referral_code") + CARD_FIELDS
+PROFILE_FIELDS = ("first_name", "last_name", "name", "dob", "password", "username", "phone", "referral_code")
 PROFILE_PROMPT = (
     "👤 <b>Profile Details</b>\n"
     "Most sites ask for these. Send them in this format:\n\n"
@@ -74,16 +73,11 @@ PROFILE_PROMPT = (
     "• Password is optional. If omitted, you will be asked when the site needs it.\n"
     "• Your message is deleted after it is read."
 )
-CARD_PROMPT = (
-    "💳 <b>Credit Card Details (Optional)</b>\n"
-    "If the site asks to confirm your age with a credit card, send:\n\n"
-    "<code>Card number: 4111111111111111\n"
-    "Expiry: 08/28\n"
-    "CVV: 123\n"
-    "ZIP code: 10001</code>\n\n"
-    "• Expiry format: <b>MM/YY</b> (or MM/YYYY)\n"
-    "• Tap <b>Skip</b> if not needed.\n"
-    "• Your message is deleted immediately after it is read."
+ID_PHOTO_PROMPT = (
+    "🪪 <b>ID Photo (Saved for Every Sign Up)</b>\n"
+    "Send <b>1 ID photo</b> here in Telegram.\n\n"
+    "• It stays saved and is uploaded automatically into <b>both</b> photo slots on every sign up.\n"
+    "• Tap <b>Skip</b> if not needed."
 )
 REFERRAL_PROMPT = (
     "🎁 <b>Referral / Invite Code (Optional)</b>\n"
@@ -103,7 +97,7 @@ def kb_main():
     return M([
         [B("🚀 New Sign Up", callback_data="su:new")],
         [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
-        [B("💳 Backup Cards", callback_data="card:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
+        [B("🪪 ID Photo", callback_data="idphoto:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
         [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
@@ -257,7 +251,7 @@ def status_text() -> str:
         f"🤖 Main model: <code>{esc(s['main_model']) or 'Not set'}</code>\n"
         f"🛟 Backup model: <code>{esc(s['backup_model']) or 'Not set'}</code>\n"
         f"🌐 Proxy: {esc(br.mask_proxy(proxy)) if proxy else 'Off (direct connection)'}\n"
-        f"💳 Cards: {sum(1 for c in store.list_cards(s) if store.card_cooldown_remaining(c, s) == 0)}/{len(store.list_cards(s))} ready (10d fail cooldown)\n"
+        f"🪪 ID Photo: {'✅ Saved (reused for both slots)' if store.has_id_photo() else '❌ Not set'}\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
@@ -1083,7 +1077,7 @@ async def start_signup_flow(update, context, url: str | None = None):
         await reply(
             update,
             f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
-            "📧 Send the email address to start immediately (saved name, DOB, card &amp; referral will be used automatically).",
+            "📧 Send the email address to start immediately (saved name, DOB, ID photo &amp; referral will be used automatically).",
             M([[B("🔗 Change Site Link", callback_data="su:change_url")]]),
             kind="prompt",
         )
@@ -1102,181 +1096,37 @@ def normalize_url(text: str) -> str | None:
     return text
 
 
-# ---------------------------------------------------------------- backup cards menu
+# ---------------------------------------------------------------- saved ID photo menu
 
-CARDS_ADD_PROMPT = (
-    "💳 <b>Add Backup Card(s)</b>\n"
-    "Send <b>one or multiple cards</b> at once in either format:\n\n"
-    "<b>Compact (one per line — best for multiple):</b>\n"
-    "<code>4111111111111111|08/28|123|10001\n"
-    "5200000000000002|11/27|456|90001</code>\n\n"
-    "<b>Or labeled (separate multiple cards with a blank line):</b>\n"
-    "<code>Card number: 4111111111111111\n"
-    "Expiry: 08/28\n"
-    "CVV: 123\n"
-    "ZIP code: 10001</code>\n\n"
-    "• Failed cards stay saved on a <b>10-day cooldown</b> and the bot auto-switches to the next ready card.\n"
-    "• Your message is deleted immediately after it is read."
-)
-
-
-def parse_cards_bulk(text: str) -> list[dict]:
-    """Parse one or multiple cards from compact (num|MM/YY|cvv|zip) or labeled blocks."""
-    out: list[dict] = []
-    labeled_lines: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            labeled_lines.append("")
-            continue
-        if "|" in line and ":" not in line:
-            parts = [x.strip() for x in line.split("|")]
-            if len(parts) >= 3:
-                num = re.sub(r"\D", "", parts[0])
-                exp = parts[1]
-                cvv = re.sub(r"\D", "", parts[2])
-                zip_c = parts[3].strip() if len(parts) >= 4 else ""
-                if len(num) >= 12 and pf.parse_card_expiry(exp):
-                    c = {"card_number": num, "card_expiry": exp, "card_cvv": cvv}
-                    if zip_c:
-                        c["zip_code"] = zip_c
-                    out.append(c)
-                    continue
-        labeled_lines.append(raw_line)
-    blocks: list[list[str]] = []
-    cur: list[str] = []
-    for line in labeled_lines:
-        s = line.strip()
-        if not s:
-            if cur:
-                blocks.append(cur)
-                cur = []
-            continue
-        if cur and re.match(r"^(card\s*number|card|cc|number)\s*[:：]", s, re.I):
-            blocks.append(cur)
-            cur = [line]
-        else:
-            cur.append(line)
-    if cur:
-        blocks.append(cur)
-    for blk in blocks:
-        fields, _ = parse_fields("\n".join(blk))
-        cf = {k: v for k, v in fields.items() if k in CARD_FIELDS}
-        if not cf.get("card_expiry") and cf.get("card_exp_month") and cf.get("card_exp_year"):
-            cf["card_expiry"] = f"{cf['card_exp_month']}/{cf['card_exp_year']}"
-        num = re.sub(r"\D", "", str(cf.get("card_number") or ""))
-        if len(num) >= 12:
-            if cf.get("card_expiry") and not pf.parse_card_expiry(cf["card_expiry"]):
-                continue
-            cf["card_number"] = num
-            out.append({k: v for k, v in cf.items() if k in ("card_number", "card_expiry", "card_cvv", "zip_code")})
-    return out
-
-
-async def show_cards_menu(update, context, edit=True):
-    s = store.load()
-    cards = store.list_cards(s)
-    now = time.time()
-    active_k = store.card_key(s.get("last_card") or {})
-    ready_cnt = sum(1 for c in cards if store.card_cooldown_remaining(c, s, now) == 0)
-    cd_cnt = len(cards) - ready_cnt
+async def show_idphoto_menu(update, context, edit=True):
+    has_photo = store.has_id_photo()
     lines = [
-        "💳 <b>Backup Cards</b>",
-        f"Saved: <b>{len(cards)}</b> ({ready_cnt} ready, {cd_cnt} on 10-day cooldown)",
-        "<i>If a card fails on Confirm, it stays saved on a 10-day cooldown and the bot switches to the next ready card automatically.</i>",
+        "🪪 <b>Saved ID Photo</b>",
+        f"Status: <b>{'✅ Saved' if has_photo else '❌ Not set'}</b>",
+        "",
+        "<i>Send 1 photo once. It stays saved and will be uploaded automatically into both photo slots whenever a site asks for ID photos.</i>",
     ]
-    rows = []
-    if cards:
-        lines.append("")
-        for i, c in enumerate(cards):
-            ck = store.card_key(c)
-            rem = store.card_cooldown_remaining(ck, s, now)
-            bits = [pf.mask_card(c.get("card_number", ""))]
-            if c.get("card_expiry"):
-                bits.append(c["card_expiry"])
-            if c.get("zip_code"):
-                bits.append(f"ZIP {c['zip_code']}")
-            info = " · ".join(bits)
-            if rem > 0:
-                status = f"⏳ {fmt_cooldown(rem)}"
-                row = [
-                    B(f"🔓 Reset #{i + 1}", callback_data=f"card:clearcd:{i}"),
-                    B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}"),
-                ]
-            elif ck == active_k:
-                status = "✅ Active"
-                row = [B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}")]
-            else:
-                status = "🟢 Ready"
-                row = [
-                    B(f"✅ Use #{i + 1}", callback_data=f"card:use:{i}"),
-                    B(f"🗑 Delete #{i + 1}", callback_data=f"card:del:{i}"),
-                ]
-            lines.append(f"{i + 1}. <code>{esc(info)}</code> — {status}")
-            rows.append(row)
-    else:
-        lines.append("\nNo cards saved yet. Tap <b>Add Card(s)</b> to add your primary and backup cards.")
-    if cd_cnt > 0:
-        rows.append([B(f"🔓 Reset All Cooldowns ({cd_cnt})", callback_data="card:clearall")])
-    rows.append([B("➕ Add Card(s)", callback_data="card:add")])
+    rows = [[B("📤 Upload / Change ID Photo" if has_photo else "📤 Upload ID Photo", callback_data="idphoto:set")]]
+    if has_photo:
+        rows.append([
+            B("👁 Preview Photo", callback_data="idphoto:view"),
+            B("🗑 Delete Photo", callback_data="idphoto:del"),
+        ])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit=edit)
-
-
-async def handle_cards_add_text(update, context, text):
-    try:
-        await update.message.delete()
-    except BadRequest:
-        pass
-    cards = parse_cards_bulk(text)
-    if not cards:
-        await reply(
-            update,
-            "❌ No valid cards recognized. Use <code>4111111111111111|08/28|123|10001</code> (one per line) "
-            "or labeled <code>Card number / Expiry / CVV / ZIP code</code>.",
-            M([[B("◀️ Back to Cards", callback_data="card:menu")]]),
-            kind="prompt",
-        )
-        return
-    added, updated = 0, 0
-    for c in cards:
-        is_new, _ = store.add_card(c)
-        if is_new:
-            added += 1
-        else:
-            updated += 1
-    context.user_data["await"] = None
-    msg_parts = []
-    if added:
-        msg_parts.append(f"{added} added")
-    if updated:
-        msg_parts.append(f"{updated} updated")
-    await reply(update, f"✅ Cards saved ({', '.join(msg_parts)}).", kind="temp")
-    await show_cards_menu(update, context, edit=False)
 
 
 async def show_ready(update, context):
     su = context.user_data["su"]
     d = su["data"]
     name = d.get("name") or " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x)
-    card_txt = "Ask when needed"
-    if d.get("card_number"):
-        bits = [pf.mask_card(d["card_number"])]
-        if d.get("card_expiry"):
-            bits.append(d["card_expiry"])
-        if d.get("zip_code"):
-            bits.append(f"ZIP {d['zip_code']}")
-        backups = sum(
-            1 for c in store.list_cards()
-            if store.card_key(c) != store.card_key(d["card_number"]) and store.card_cooldown_remaining(c) == 0
-        )
-        card_txt = ", ".join(bits) + (f" (+{backups} backup{'s' if backups != 1 else ''})" if backups else "")
+    id_txt = "Saved ✅ (both slots)" if d.get("id_photo") else "Skip / Ask when needed"
     text = ("🧾 <b>Ready to Start</b>\n"
             f"🔗 {esc(su['url'])}\n📧 {esc(su['email'])}\n"
             f"👤 Name: {esc(name) or 'Ask when needed'}\n"
             f"🎂 Date of birth: {esc(d.get('dob')) or 'Ask when needed'}\n"
             f"🔐 Password: {'Provided' if d.get('password') else 'Ask when needed'}\n"
-            f"💳 Card: {esc(card_txt)}\n"
+            f"🪪 ID Photo: {esc(id_txt)}\n"
             f"🎁 Referral code: {esc(d.get('referral_code')) or 'Skip (none)'}\n"
             f"📝 Instructions: {esc(' / '.join(su['notes'])) or 'None'}\n"
             f"🖼 Reference screenshot: {'Attached' if su['hint'] else 'None'}\n\n"
@@ -1344,66 +1194,18 @@ async def handle_profile_text(update, context, text):
     su["data"].update(fields)
     su["notes"] += notes
     store.set("last_profile", {k: v for k, v in su["data"].items() if k in ("first_name", "last_name", "name", "dob")})
-    if any(k in su["data"] for k in CARD_FIELDS):
-        pf.derive(su["data"])
-        c_obj = {k: v for k, v in su["data"].items()
-                 if k in ("card_number", "card_expiry", "card_cvv", "zip_code")}
-        store.set("last_card", c_obj)
-        store.add_card(c_obj)
-        if su["data"].get("referral_code"):
-            store.set("last_referral", su["data"]["referral_code"])
-            context.user_data["await"] = "su_notes"
-            await show_ready(update, context)
-        else:
-            await ask_referral(update, context)
-    else:
-        await ask_card(update, context)
+    if su["data"].get("referral_code"):
+        store.set("last_referral", su["data"]["referral_code"])
+    await ask_idphoto(update, context)
 
 
-async def ask_card(update, context):
-    context.user_data["await"] = "su_card"
-    avail = store.get_available_card() or {}
+async def ask_idphoto(update, context):
+    context.user_data["await"] = "su_idphoto"
     rows = []
-    if avail.get("card_number"):
-        parts = [pf.mask_card(avail["card_number"])]
-        if avail.get("card_expiry"):
-            parts.append(avail["card_expiry"])
-        if avail.get("zip_code"):
-            parts.append(f"ZIP {avail['zip_code']}")
-        summary = ", ".join(parts)
-        rows.append([B(f"♻️ Use ready card ({summary[:38]})", callback_data="su:card_last")])
-    rows.append([B("⏭ Skip", callback_data="su:card_skip")])
-    await reply(update, CARD_PROMPT, M(rows), kind="prompt")
-
-
-async def handle_card_text(update, context, text):
-    su = context.user_data["su"]
-    fields, notes = parse_fields(text)
-    try:
-        await update.message.delete()
-    except BadRequest:
-        pass
-    card_fields = {k: v for k, v in fields.items() if k in CARD_FIELDS}
-    if not card_fields:
-        await reply(update, "❌ No card details were recognized. Please use this format:\n\n"
-                            "<code>Card number: 4111111111111111\nExpiry: 08/28\nCVV: 123\nZIP code: 10001</code>",
-                    M([[B("⏭ Skip", callback_data="su:card_skip")]]), kind="prompt")
-        return
-    if not card_fields.get("card_expiry") and card_fields.get("card_exp_month") and card_fields.get("card_exp_year"):
-        card_fields["card_expiry"] = f"{card_fields['card_exp_month']}/{card_fields['card_exp_year']}"
-    if "card_expiry" in card_fields and not pf.parse_card_expiry(card_fields["card_expiry"]):
-        await reply(update, "❌ The expiry date was not recognized.\n"
-                            "Please send the details again using <b>MM/YY</b>, for example <code>Expiry: 08/28</code>",
-                    M([[B("⏭ Skip", callback_data="su:card_skip")]]), kind="prompt")
-        return
-    su["data"].update(card_fields)
-    pf.derive(su["data"])
-    su["notes"] += notes
-    c_obj = {k: v for k, v in su["data"].items()
-             if k in ("card_number", "card_expiry", "card_cvv", "zip_code")}
-    store.set("last_card", c_obj)
-    store.add_card(c_obj)
-    await ask_referral(update, context)
+    if store.has_id_photo():
+        rows.append([B("♻️ Use saved ID photo", callback_data="su:idphoto_last")])
+    rows.append([B("⏭ Skip", callback_data="su:idphoto_skip")])
+    await reply(update, ID_PHOTO_PROMPT, M(rows), kind="prompt")
 
 
 async def ask_referral(update, context):
@@ -1493,7 +1295,7 @@ async def run_job(app: Application, job: dict, su: dict):
         else:
             await progress("🏠 Using direct connection (no proxy selected)")
         s = store.load()
-        async def send_card_photo(photo_bytes: bytes, caption: str):
+        async def send_status_photo(photo_bytes: bytes, caption: str):
             try:
                 await bot.send_photo(chat_id, photo_bytes, caption=caption[:1024])
             except Exception:  # noqa: BLE001
@@ -1505,7 +1307,7 @@ async def run_job(app: Application, job: dict, su: dict):
             hint_image=su["hint"], proxy=proxy, headless=HEADLESS,
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
             timezone_id=(info or {}).get("timezone") if proxy else None,
-            notify_photo=send_card_photo,
+            notify_photo=send_status_photo,
         )
         result = await agent.run()
         proxy_note = ""
@@ -1617,30 +1419,31 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         store.set("backup_model", "")
         await show_model_menu(update, context)
 
-    elif data == "card:menu":
-        await show_cards_menu(update, context, edit=True)
-    elif data == "card:add":
-        ud["await"] = "card_add"
-        await reply(update, CARDS_ADD_PROMPT, M([[B("◀️ Back to Cards", callback_data="card:menu")]]), kind="prompt")
-    elif data.startswith("card:use:"):
-        idx = int(data.split(":")[2])
-        cards = store.list_cards()
-        if 0 <= idx < len(cards):
-            store.set("last_card", cards[idx])
-        await show_cards_menu(update, context, edit=True)
-    elif data.startswith("card:clearcd:"):
-        idx = int(data.split(":")[2])
-        cards = store.list_cards()
-        if 0 <= idx < len(cards):
-            store.clear_card_cooldown(cards[idx])
-        await show_cards_menu(update, context, edit=True)
-    elif data == "card:clearall":
-        store.clear_all_card_cooldowns()
-        await show_cards_menu(update, context, edit=True)
-    elif data.startswith("card:del:"):
-        idx = int(data.split(":")[2])
-        store.remove_card(idx)
-        await show_cards_menu(update, context, edit=True)
+    elif data == "idphoto:menu":
+        await show_idphoto_menu(update, context, edit=True)
+    elif data == "idphoto:set":
+        ud["await"] = "idphoto_set"
+        await reply(
+            update,
+            "📤 Send <b>1 ID photo</b> now (as a photo or image file).\n"
+            "<i>It will stay saved and be uploaded into both photo slots on every sign up.</i>",
+            M([[B("◀️ Back to ID Photo", callback_data="idphoto:menu")]]),
+            kind="prompt",
+        )
+    elif data == "idphoto:view":
+        path = store.get_id_photo_path()
+        if path:
+            with open(path, "rb") as fh:
+                m = await update.get_bot().send_photo(
+                    update.effective_chat.id, fh, caption="🪪 Currently saved ID photo (used for both slots)."
+                )
+            delete_later(m, INFO_DELETE)
+        else:
+            await reply(update, "❌ No ID photo saved yet.", kind="temp")
+    elif data == "idphoto:del":
+        store.delete_id_photo()
+        await reply(update, "🗑 Saved ID photo deleted.", kind="temp")
+        await show_idphoto_menu(update, context, edit=True)
 
     elif data == "proxy:menu":
         await show_proxy_menu(update, context, edit=True)
@@ -1740,15 +1543,20 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if data == "su:profile_last":
             ud["su"]["data"].update(store.get("last_profile") or {})
-        await ask_card(update, context)
-    elif data in ("su:card_last", "su:card_skip"):
+        await ask_idphoto(update, context)
+    elif data in ("su:idphoto_last", "su:idphoto_skip"):
         if "su" not in ud:
             await reply(update, "This sign up has expired. Please start again.", kb_main())
             return
-        if data == "su:card_last":
-            ud["su"]["data"].update(store.get_available_card() or store.get("last_card") or {})
-            pf.derive(ud["su"]["data"])
-        await ask_referral(update, context)
+        if data == "su:idphoto_last":
+            path = store.get_id_photo_path()
+            if path:
+                ud["su"]["data"]["id_photo"] = path
+        if ud["su"]["data"].get("referral_code"):
+            ud["await"] = "su_notes"
+            await show_ready(update, context)
+        else:
+            await ask_referral(update, context)
     elif data in ("su:ref_last", "su:ref_skip"):
         if "su" not in ud:
             await reply(update, "This sign up has expired. Please start again.", kb_main())
@@ -1802,8 +1610,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
         await handle_model_text(update, context, text, waiting.split("_")[1])
-    elif waiting == "card_add":
-        await handle_cards_add_text(update, context, text)
     elif waiting == "proxy":
         await handle_proxy_text(update, context, text)
     elif waiting == "guide":
@@ -1829,7 +1635,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if s_now.get("auto_saved_details"):
             d = ud["su"]["data"]
             d.update(s_now.get("last_profile") or {})
-            d.update(store.get_available_card(data=s_now) or {})
+            id_path = store.get_id_photo_path()
+            if id_path:
+                d["id_photo"] = id_path
             last_ref = (s_now.get("last_referral") or "").strip()
             if last_ref:
                 d["referral_code"] = last_ref
@@ -1839,8 +1647,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ask_profile(update, context)
     elif waiting == "su_profile":
         await handle_profile_text(update, context, text)
-    elif waiting == "su_card":
-        await handle_card_text(update, context, text)
+    elif waiting == "su_idphoto":
+        await reply(
+            update,
+            "📷 Please send the ID card as a <b>photo</b> (or tap Use saved ID photo / Skip).",
+            M(([[B("♻️ Use saved ID photo", callback_data="su:idphoto_last")]] if store.has_id_photo() else [])
+              + [[B("⏭ Skip", callback_data="su:idphoto_skip")]]),
+            kind="prompt",
+        )
+    elif waiting == "idphoto_set":
+        await reply(
+            update,
+            "📷 Please send an <b>image / photo</b> to save as your ID photo.",
+            M([[B("◀️ Back to ID Photo", callback_data="idphoto:menu")]]),
+            kind="prompt",
+        )
     elif waiting == "su_referral":
         await handle_referral_text(update, context, text)
     elif waiting == "su_notes":
@@ -1862,16 +1683,58 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
-    ud = context.user_data
-    if ud.get("await") != "su_notes" or "su" not in ud:
-        await reply(update, "Screenshots can only be added while setting up a sign up.", kb_main())
+    if update.message.photo:
+        f = await update.message.photo[-1].get_file()
+    elif update.message.document:
+        f = await update.message.document.get_file()
+    else:
         return
-    photo = update.message.photo[-1]
-    f = await photo.get_file()
-    ud["su"]["hint"] = bytes(await f.download_as_bytearray())
-    if update.message.caption:
-        parse_notes(ud["su"], update.message.caption)
-    await show_ready(update, context)
+    photo_bytes = bytes(await f.download_as_bytearray())
+    ud = context.user_data
+
+    # 1) Running job asked for an ID photo
+    job = context.application.bot_data.get("job")
+    if job and job.get("future") and not job["future"].done():
+        path = store.save_id_photo(photo_bytes)
+        job["future"].set_result(path)
+        await delete_now(update.get_bot(), update.effective_chat.id, job.pop("ask_ids", []))
+        await reply(update, "🪪 ID photo saved & received. Continuing…", kind="temp")
+        return
+
+    waiting = ud.get("await")
+    if waiting and PROMPT_MSGS.get(update.effective_chat.id):
+        await delete_now(update.get_bot(), update.effective_chat.id,
+                         [PROMPT_MSGS.pop(update.effective_chat.id)])
+
+    # 2) Saving ID photo from main menu
+    if waiting == "idphoto_set":
+        store.save_id_photo(photo_bytes)
+        ud["await"] = None
+        await reply(update, "✅ ID photo saved! It will be reused in both slots on every sign up.", kind="temp")
+        await show_idphoto_menu(update, context, edit=False)
+        return
+
+    # 3) Saving ID photo during sign up setup
+    if waiting == "su_idphoto" and "su" in ud:
+        path = store.save_id_photo(photo_bytes)
+        ud["su"]["data"]["id_photo"] = path
+        await reply(update, "✅ ID photo saved for this & future sign ups.", kind="temp")
+        if ud["su"]["data"].get("referral_code"):
+            ud["await"] = "su_notes"
+            await show_ready(update, context)
+        else:
+            await ask_referral(update, context)
+        return
+
+    # 4) Reference screenshot on Ready screen
+    if waiting == "su_notes" and "su" in ud:
+        ud["su"]["hint"] = photo_bytes
+        if update.message.caption:
+            parse_notes(ud["su"], update.message.caption)
+        await show_ready(update, context)
+        return
+
+    await reply(update, "Use 🪪 ID Photo from the menu to save your ID photo, or attach a screenshot during sign up.", kb_main())
 
 
 # ---------------------------------------------------------------- startup
@@ -1940,7 +1803,7 @@ def main():
     app.add_handler(CommandHandler(["useproxy", "testproxy", "delproxy"], cmd_proxy_number))
     app.add_handler(CommandHandler("accounts", cmd_accounts))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)

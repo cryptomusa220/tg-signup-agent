@@ -175,6 +175,7 @@ _SNAPSHOT_JS = r"""
               '[role=tab],[role=option],[role=menuitem],[role=combobox],[contenteditable=true],label,summary';
   const out = [];
   let n = 0;
+  let fileIdx = 0;
   const vis = (el) => {
     const r = el.getBoundingClientRect();
     const st = getComputedStyle(el);
@@ -184,13 +185,18 @@ _SNAPSHOT_JS = r"""
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'hidden') continue;
+    const isFile = (tag === 'input' && type === 'file');
+    let thisFileIdx = -1;
+    if (isFile) {
+      thisFileIdx = fileIdx++;
+    }
     if (tag === 'label') {
       const c = el.control;
-      if (!c || !['checkbox', 'radio'].includes(c.type)) continue;
+      if (!c || !['checkbox', 'radio', 'file'].includes(c.type)) continue;
     }
-    if (!vis(el)) continue;
+    if (!isFile && !vis(el)) continue;
     const r = el.getBoundingClientRect();
-    if (r.bottom < -50 || r.top > window.innerHeight * 2.5) continue;
+    if (!isFile && (r.bottom < -50 || r.top > window.innerHeight * 2.5)) continue;
     n += 1;
     if (n > 160) break;
     el.setAttribute('data-agent-id', String(n));
@@ -198,6 +204,9 @@ _SNAPSHOT_JS = r"""
     if (el.id) {
       const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
       if (l) label = l.innerText.trim().replace(/\s+/g, ' ').slice(0, 60);
+    }
+    if (!label && isFile && el.parentElement) {
+      label = (el.parentElement.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60);
     }
     const isField = ['input', 'textarea', 'select'].includes(tag);
     let text = isField ? '' : (el.innerText || el.getAttribute('value') || '').trim().replace(/\s+/g, ' ').slice(0, 80);
@@ -218,7 +227,8 @@ _SNAPSHOT_JS = r"""
       required: el.required === true || el.getAttribute('aria-required') === 'true',
       checked: el.checked === true,
       disabled: !!el.disabled,
-      in_view: r.top >= 0 && r.bottom <= window.innerHeight,
+      in_view: isFile ? true : (r.top >= 0 && r.bottom <= window.innerHeight),
+      file_index: thisFileIdx,
     });
   }
   const bodyText = (document.body ? document.body.innerText : '').replace(/\s+\n/g, '\n').slice(0, 1800);
@@ -288,6 +298,9 @@ def locator_spec(e: dict) -> dict:
         return {"css": f'{tag}[placeholder="{e["placeholder"]}"]'}
     if e.get("aria"):
         return {"css": f'{tag}[aria-label="{e["aria"]}"]'}
+    if tag == "input" and e.get("type") == "file":
+        idx = int(e.get("file_index", 0) or 0)
+        return {"css": 'input[type="file"]', "nth": max(0, idx)}
     if tag == "input" and e.get("type") in ("email", "password", "tel"):
         return {"css": f'input[type="{e["type"]}"]'}
     if tag == "input" and e.get("autocomplete") == "one-time-code":
@@ -297,16 +310,20 @@ def locator_spec(e: dict) -> dict:
     return {"css": tag}
 
 
-async def resolve(page: Page, spec: dict, timeout: int | None = None):
+async def resolve(page: Page, spec: dict, timeout: int | None = None, *, attached_ok: bool = False):
     if timeout is None:
         timeout = 20000 if sys.platform.startswith("linux") else 12000
+    nth = spec.get("nth")
     if "css" in spec:
-        loc = page.locator(spec["css"]).first
+        base = page.locator(spec["css"])
     else:
-        loc = page.locator(spec["tag"]).filter(
+        base = page.locator(spec["tag"]).filter(
             has_text=re.compile(rf"^\s*{re.escape(spec['text'])}\s*$")
-        ).first
-    await loc.wait_for(state="visible", timeout=timeout)
+        )
+    loc = base.nth(int(nth)) if nth is not None else base.first
+    is_file_css = 'type="file"' in str(spec.get("css") or "")
+    state = "attached" if (attached_ok or is_file_css) else "visible"
+    await loc.wait_for(state=state, timeout=timeout)
     return loc
 
 
@@ -462,6 +479,61 @@ async def smart_select(page: Page, loc, value: str):
     raise ValueError(f"opened the dropdown but found no visible option '{value}'")
 
 
+async def smart_upload(page: Page, loc, file_path: str):
+    """Upload a local image/file via <input type=file> or a visible upload button/dropzone."""
+    if not file_path:
+        raise ValueError("No ID photo file path provided")
+    tag = ""
+    inp_type = ""
+    try:
+        info = await loc.evaluate("e => ({tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') || '').toLowerCase()})")
+        tag, inp_type = info.get("tag", ""), info.get("type", "")
+    except Exception:  # noqa: BLE001
+        pass
+    # Case 1: locator is already an <input type="file">
+    if tag == "input" and inp_type == "file":
+        await loc.set_input_files(file_path, timeout=10000)
+        await asyncio.sleep(0.8)
+        return
+    # Case 2: locator wraps an <input type="file"> (common in dropzones/labels)
+    try:
+        nested = loc.locator('input[type="file"]').first
+        if await nested.count() > 0:
+            await nested.set_input_files(file_path, timeout=10000)
+            await asyncio.sleep(0.8)
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    # Case 3: clicking the button triggers the native file chooser
+    try:
+        async with page.expect_file_chooser(timeout=6000) as fc_info:
+            await smart_click(page, loc)
+        fc = await fc_info.value
+        await fc.set_files(file_path)
+        await asyncio.sleep(0.8)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    # Case 4: fallback — find the first empty <input type="file"> on the page
+    file_inputs = page.locator('input[type="file"]')
+    cnt = await file_inputs.count()
+    for idx in range(cnt):
+        fi = file_inputs.nth(idx)
+        try:
+            has_files = await fi.evaluate("e => !!(e.files && e.files.length > 0)")
+            if not has_files:
+                await fi.set_input_files(file_path, timeout=10000)
+                await asyncio.sleep(0.8)
+                return
+        except Exception:  # noqa: BLE001
+            continue
+    if cnt > 0:
+        await file_inputs.first.set_input_files(file_path, timeout=10000)
+        await asyncio.sleep(0.8)
+        return
+    raise RuntimeError("Could not upload photo: no file chooser or file input was found")
+
+
 async def do_action(page: Page, action: str, loc=None, value: str = "", seconds: float = 0):
     """Run one action. loc is a Playwright locator for element actions."""
     if action == "click":
@@ -474,6 +546,8 @@ async def do_action(page: Page, action: str, loc=None, value: str = "", seconds:
         await page.keyboard.type(value, delay=45)
     elif action == "select":
         await smart_select(page, loc, value)
+    elif action == "upload":
+        await smart_upload(page, loc, value)
     elif action == "check":
         try:
             if not await loc.is_checked():
@@ -487,7 +561,7 @@ async def do_action(page: Page, action: str, loc=None, value: str = "", seconds:
     elif action == "goto":
         await open_url(page, value)
     elif action == "wait":
-        await asyncio.sleep(max(1.0, min(float(seconds or 3), 20.0)))
+        await asyncio.sleep(max(1.0, min(float(seconds or 3), 90.0)))
         return
     else:
         raise ValueError(f"unknown action {action}")
