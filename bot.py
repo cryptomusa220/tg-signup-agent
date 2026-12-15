@@ -33,7 +33,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.3"
+VERSION = "3.4"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -1099,9 +1099,9 @@ async def start_signup_flow(update, context, url: str | None = None):
         await reply(
             update,
             f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
-            (f"📧 Send the email address to start immediately (saved name, DOB, "
-             f"{'ID photo' if s.get('verify_method', 'id_photo') == 'id_photo' else 'virtual card'} "
-             "&amp; referral will be used automatically)."),
+            + f"📧 Send the email address to start immediately (saved name, DOB, "
+            + f"{'ID photo' if s.get('verify_method', 'id_photo') == 'id_photo' else 'virtual card'} "
+            + "&amp; referral will be used automatically).",
             M([[B("🔗 Change Site Link", callback_data="su:change_url")]]),
             kind="prompt",
         )
