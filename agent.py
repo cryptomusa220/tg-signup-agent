@@ -733,6 +733,7 @@ class SignupJob:
         deferred_names: list[dict] = []
         only_skipped_names = False
         skip_card_section = False
+        entered_card_page = False
         done_sigs: set[str] = set()
         card_steps_on_page: list[dict] = []
 
@@ -774,15 +775,44 @@ class SignupJob:
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
                     is_slow = sys.platform.startswith("linux")
-                    if is_opt_name or is_opt_card:
+                    is_card_choice = is_opt_card and a == "click"
+                    if is_card_choice:
+                        # Wait patiently for "Use a credit card" to load (up to 10s PC / 16s Phone),
+                        # but exit early ONLY if the Welcome "Continue" screen appeared instead!
+                        loc = None
+                        deadline = time.monotonic() + (16.0 if is_slow else 10.0)
+                        while time.monotonic() < deadline:
+                            try:
+                                loc = await br.resolve(self.page, st["locator"], timeout=1000)
+                                break
+                            except Exception:  # noqa: BLE001
+                                pass
+                            # Check if the site genuinely skipped age verification and went straight to Welcome/Home
+                            try:
+                                body_txt = (await self.page.inner_text("body", timeout=800)).lower()
+                                if "use a credit card" not in body_txt and (
+                                    "get started" in body_txt or "redeem invite code" in body_txt
+                                ):
+                                    break
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if loc is None:
+                            raise TimeoutError("Use a credit card did not appear on this run")
+                    elif is_opt_name:
                         timeout = 4000 if is_slow else 2500
+                        loc = await br.resolve(self.page, st["locator"], timeout=timeout)
+                    elif is_opt_card and not entered_card_page:
+                        timeout = 8000 if is_slow else 5000
+                        loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     else:
                         timeout = 20000 if is_slow else 12000
-                    loc = await br.resolve(self.page, st["locator"], timeout=timeout)
+                        loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     before = await br.page_signature(self.page)
                     before_url = getattr(self.page, "url", "") or ""
                     await br.do_action(self.page, a, loc, await self._value(st.get("value", "")))
                     only_skipped_names = False
+                    if is_opt_card and a == "click":
+                        entered_card_page = True
                     done_sigs.add(f"{a}|{st.get('locator')}|{st.get('value', '')}")
                     if self._is_card_input_step(st):
                         card_steps_on_page = [x for x in card_steps_on_page if x.get("locator") != st.get("locator")]
@@ -832,7 +862,7 @@ class SignupJob:
                     self.history.append(f"(recipe) skipped absent name field '{st.get('desc', '')}'")
                     step_pos += 1
                     continue
-                if is_opt_card:
+                if is_opt_card and not entered_card_page:
                     skip_card_section = True
                     self.history.append(f"(recipe) skipped absent card step '{st.get('desc', '')}'")
                     step_pos += 1
