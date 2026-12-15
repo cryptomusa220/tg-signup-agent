@@ -16,6 +16,7 @@ RECIPES_DIR = DATA_DIR / "recipes"
 SHOTS_DIR = DATA_DIR / "screenshots"
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
 ID_PHOTO_FILE = DATA_DIR / "id_photo.jpg"
+ID_PHOTOS_DIR = DATA_DIR / "id_photos"
 
 DEFAULTS = {
     "gemini_api_key": "",
@@ -25,6 +26,9 @@ DEFAULTS = {
     "active_proxy": None,   # index into proxies, or None for home internet
     "use_recipes": True,
     "last_profile": {},     # first/last name, date of birth from the previous sign up
+    "id_photos": [],        # saved ID photos (primary + backup photos)
+    "active_id_photo": "",  # id of preferred/active ID photo
+    "id_photo_cooldowns": {},  # photo_id -> unix timestamp when 5-day cooldown ends
     "last_referral": "",    # referral / invite code from the previous sign up
     "last_url": "",         # site link from the previous sign up
     "auto_saved_details": False,  # auto-fill saved name/dob/id_photo/referral and start right after email
@@ -39,7 +43,7 @@ _lock = threading.Lock()
 
 
 def _ensure_dirs():
-    for d in (DATA_DIR, RECIPES_DIR, SHOTS_DIR):
+    for d in (DATA_DIR, RECIPES_DIR, SHOTS_DIR, ID_PHOTOS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -384,31 +388,216 @@ def remove_proxies(raws) -> int:
     save(data)
     return len(proxies) - len(data["proxies"])
 
-# ---------------------------------------------------------------- saved ID photo
+# ---------------------------------------------------------------- saved ID photos & 5-day cooldown
 
-def save_id_photo(photo_bytes: bytes) -> str:
-    """Save the user's ID photo to disk (reused automatically in both upload slots)."""
-    _ensure_dirs()
-    with _lock:
-        tmp = ID_PHOTO_FILE.with_suffix(".tmp")
-        tmp.write_bytes(photo_bytes)
-        tmp.replace(ID_PHOTO_FILE)
-    return str(ID_PHOTO_FILE)
+ID_PHOTO_COOLDOWN_SECONDS = 5 * 24 * 3600   # 5 days (ready again on day 6)
 
 
-def get_id_photo_path() -> str | None:
-    """Return the path to the saved ID photo if it exists, otherwise None."""
-    if ID_PHOTO_FILE.exists() and ID_PHOTO_FILE.stat().st_size > 0:
-        return str(ID_PHOTO_FILE)
+def _photo_id(entry_or_id) -> str:
+    if isinstance(entry_or_id, dict):
+        return str(entry_or_id.get("id") or "").strip()
+    return str(entry_or_id or "").strip()
+
+
+def id_photo_path(entry_or_id, data: dict | None = None) -> str | None:
+    """Return full filesystem path for an ID photo entry or photo_id, if it exists."""
+    if isinstance(entry_or_id, dict):
+        fname = entry_or_id.get("file") or ""
+        if fname:
+            fp = ID_PHOTOS_DIR / fname
+            if fp.exists() and fp.stat().st_size > 0:
+                return str(fp)
+    pid = _photo_id(entry_or_id)
+    if not pid:
+        return None
+    data = load() if data is None else data
+    for item in (data.get("id_photos") or []):
+        if isinstance(item, dict) and _photo_id(item) == pid:
+            fp = ID_PHOTOS_DIR / str(item.get("file") or "")
+            if fp.exists() and fp.stat().st_size > 0:
+                return str(fp)
     return None
 
 
+def list_id_photos(data: dict | None = None) -> list[dict]:
+    """Return all saved ID photos whose files exist on disk (auto-migrating legacy id_photo.jpg)."""
+    _ensure_dirs()
+    own_load = data is None
+    data = load() if own_load else data
+    photos = []
+    for item in (data.get("id_photos") or []):
+        if not isinstance(item, dict) or not item.get("id") or not item.get("file"):
+            continue
+        fp = ID_PHOTOS_DIR / str(item["file"])
+        if fp.exists() and fp.stat().st_size > 0:
+            photos.append(dict(item))
+    # Auto-migrate single legacy data/id_photo.jpg into the backup pool
+    if not photos and ID_PHOTO_FILE.exists() and ID_PHOTO_FILE.stat().st_size > 0:
+        pid = f"p{int(time.time() * 1000)}"
+        fname = f"{pid}.jpg"
+        dst = ID_PHOTOS_DIR / fname
+        dst.write_bytes(ID_PHOTO_FILE.read_bytes())
+        entry = {"id": pid, "file": fname, "added_at": time.strftime("%Y-%m-%d %H:%M")}
+        photos = [entry]
+        if own_load:
+            data["id_photos"] = photos
+            data["active_id_photo"] = pid
+            save(data)
+    return photos
+
+
+def add_id_photo(photo_bytes: bytes) -> tuple[dict, int]:
+    """Save a new ID photo to the backup pool. Returns (entry, total_count)."""
+    _ensure_dirs()
+    data = load()
+    photos = list_id_photos(data)
+    pid = f"p{int(time.time() * 1000)}_{len(photos) + 1}"
+    fname = f"{pid}.jpg"
+    dst = ID_PHOTOS_DIR / fname
+    with _lock:
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_bytes(photo_bytes)
+        tmp.replace(dst)
+    entry = {"id": pid, "file": fname, "added_at": time.strftime("%Y-%m-%d %H:%M")}
+    photos.append(entry)
+    data["id_photos"] = photos
+    if not data.get("active_id_photo"):
+        data["active_id_photo"] = pid
+    save(data)
+    return entry, len(photos)
+
+
+def save_id_photo(photo_bytes: bytes) -> str:
+    """Backward-compatible helper: adds photo to pool and returns its path."""
+    entry, _ = add_id_photo(photo_bytes)
+    return str(ID_PHOTOS_DIR / entry["file"])
+
+
+def remove_id_photo(index: int) -> bool:
+    """Remove an ID photo by 0-based index, delete its file, and clean up its cooldown."""
+    data = load()
+    photos = list_id_photos(data)
+    if index < 0 or index >= len(photos):
+        return False
+    removed = photos.pop(index)
+    pid = _photo_id(removed)
+    fp = ID_PHOTOS_DIR / str(removed.get("file") or "")
+    try:
+        if fp.exists():
+            fp.unlink()
+    except OSError:
+        pass
+    data["id_photos"] = photos
+    cds = dict(data.get("id_photo_cooldowns") or {})
+    cds.pop(pid, None)
+    data["id_photo_cooldowns"] = cds
+    if data.get("active_id_photo") == pid:
+        nxt = get_available_id_photo(data=data)
+        data["active_id_photo"] = nxt["id"] if nxt else (photos[0]["id"] if photos else "")
+    save(data)
+    return True
+
+
+def id_photo_cooldown_remaining(entry_or_id, data: dict | None = None, now: float | None = None) -> int:
+    """Seconds remaining in 5-day cooldown for an ID photo, or 0 if ready."""
+    pid = _photo_id(entry_or_id)
+    if not pid:
+        return 0
+    data = load() if data is None else data
+    until = (data.get("id_photo_cooldowns") or {}).get(pid)
+    if not until:
+        return 0
+    rem = int(until - (time.time() if now is None else now))
+    return rem if rem > 0 else 0
+
+
+def set_id_photo_cooldown(entry_or_id, seconds: int = ID_PHOTO_COOLDOWN_SECONDS) -> None:
+    """Put an ID photo on 5-day cooldown while keeping it saved in the backup pool."""
+    pid = _photo_id(entry_or_id)
+    if not pid or seconds <= 0:
+        return
+    now = time.time()
+    data = load()
+    photos = list_id_photos(data)
+    valid_ids = {_photo_id(x) for x in photos}
+    cds = {k: ts for k, ts in (data.get("id_photo_cooldowns") or {}).items()
+           if ts > now and k in valid_ids}
+    if pid in valid_ids:
+        cds[pid] = now + seconds
+    data["id_photo_cooldowns"] = cds
+    save(data)
+
+
+def clear_id_photo_cooldown(entry_or_id) -> None:
+    """Remove cooldown from a specific ID photo."""
+    pid = _photo_id(entry_or_id)
+    if not pid:
+        return
+    data = load()
+    cds = dict(data.get("id_photo_cooldowns") or {})
+    if pid in cds:
+        cds.pop(pid, None)
+        data["id_photo_cooldowns"] = cds
+        save(data)
+
+
+def clear_all_id_photo_cooldowns() -> int:
+    """Clear cooldowns from all saved ID photos. Returns how many were cleared."""
+    data = load()
+    cds = data.get("id_photo_cooldowns") or {}
+    count = len(cds)
+    if count:
+        data["id_photo_cooldowns"] = {}
+        save(data)
+    return count
+
+
+def get_available_id_photo(exclude_ids=None, data: dict | None = None) -> dict | None:
+    """Return the first saved ID photo not on cooldown (preferring active_id_photo if ready)."""
+    data = load() if data is None else data
+    photos = list_id_photos(data)
+    if not photos:
+        return None
+    excl = {_photo_id(x) for x in (exclude_ids or ())}
+    now = time.time()
+    active_id = str(data.get("active_id_photo") or "")
+    ordered = sorted(photos, key=lambda x: 0 if _photo_id(x) == active_id else 1)
+    for item in ordered:
+        pid = _photo_id(item)
+        if pid in excl:
+            continue
+        if id_photo_cooldown_remaining(pid, data, now) == 0:
+            return dict(item)
+    return None
+
+
+def next_backup_id_photo(failed_id: str, cooldown_seconds: int = ID_PHOTO_COOLDOWN_SECONDS,
+                         exclude_ids=None) -> dict | None:
+    """Put failed_id on 5-day cooldown (keeping it saved) and return the next ready backup ID photo."""
+    fid = _photo_id(failed_id)
+    if fid:
+        set_id_photo_cooldown(fid, cooldown_seconds)
+    excl = {_photo_id(x) for x in (exclude_ids or ())}
+    if fid:
+        excl.add(fid)
+    nxt = get_available_id_photo(exclude_ids=excl)
+    if nxt:
+        set("active_id_photo", nxt["id"])
+    return nxt
+
+
+def get_id_photo_path() -> str | None:
+    """Return path of the next ready (non-cooldown) ID photo, or None."""
+    avail = get_available_id_photo()
+    return id_photo_path(avail) if avail else None
+
+
 def has_id_photo() -> bool:
-    return get_id_photo_path() is not None
+    return bool(list_id_photos())
 
 
 def delete_id_photo() -> bool:
-    """Delete the saved ID photo from disk. Returns True if a file was removed."""
+    """Delete legacy single ID photo if present."""
     with _lock:
         if ID_PHOTO_FILE.exists():
             ID_PHOTO_FILE.unlink()

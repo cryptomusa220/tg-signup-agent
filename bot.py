@@ -33,7 +33,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.1"
+VERSION = "3.2"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -74,9 +74,9 @@ PROFILE_PROMPT = (
     "• Your message is deleted after it is read."
 )
 ID_PHOTO_PROMPT = (
-    "🪪 <b>ID Photo (Saved for Every Sign Up)</b>\n"
-    "Send <b>1 ID photo</b> here in Telegram.\n\n"
-    "• It stays saved and is uploaded automatically into <b>both</b> photo slots on every sign up.\n"
+    "🪪 <b>ID Photo (Optional — Backup Pool)</b>\n"
+    "Send an ID photo to add &amp; use for this sign up, or tap <b>Use ready ID photo</b>.\n\n"
+    "• Failed photos go on a <b>5-day cooldown</b> and the bot auto-switches to your backup photos (up to 3 tries).\n"
     "• Tap <b>Skip</b> if not needed."
 )
 REFERRAL_PROMPT = (
@@ -97,7 +97,7 @@ def kb_main():
     return M([
         [B("🚀 New Sign Up", callback_data="su:new")],
         [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
-        [B("🪪 ID Photo", callback_data="idphoto:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
+        [B("🪪 Backup ID Photos", callback_data="idphoto:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
         [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
@@ -251,7 +251,7 @@ def status_text() -> str:
         f"🤖 Main model: <code>{esc(s['main_model']) or 'Not set'}</code>\n"
         f"🛟 Backup model: <code>{esc(s['backup_model']) or 'Not set'}</code>\n"
         f"🌐 Proxy: {esc(br.mask_proxy(proxy)) if proxy else 'Off (direct connection)'}\n"
-        f"🪪 ID Photo: {'✅ Saved (reused for both slots)' if store.has_id_photo() else '❌ Not set'}\n"
+        f"🪪 ID Photos: {sum(1 for x in store.list_id_photos(s) if store.id_photo_cooldown_remaining(x, s) == 0)}/{len(store.list_id_photos(s))} ready (5d fail cooldown)\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
@@ -1096,22 +1096,64 @@ def normalize_url(text: str) -> str | None:
     return text
 
 
-# ---------------------------------------------------------------- saved ID photo menu
+# ---------------------------------------------------------------- backup ID photos menu
+
+IDPHOTO_ADD_PROMPT = (
+    "🪪 <b>Add Backup ID Photo(s)</b>\n"
+    "Send <b>one or multiple ID photos</b> here (as photos or image files).\n\n"
+    "• Each photo is saved to your backup pool and uploaded into <b>both</b> slots automatically.\n"
+    "• If a photo fails age confirmation, it goes on a <b>5-day cooldown</b> and the bot retries with the next ready photo (up to 3 tries).\n"
+    "• When you finish sending photos, tap <b>Done</b> below."
+)
+
 
 async def show_idphoto_menu(update, context, edit=True):
-    has_photo = store.has_id_photo()
+    s = store.load()
+    photos = store.list_id_photos(s)
+    now = time.time()
+    active_id = str(s.get("active_id_photo") or "")
+    ready_cnt = sum(1 for x in photos if store.id_photo_cooldown_remaining(x, s, now) == 0)
+    cd_cnt = len(photos) - ready_cnt
     lines = [
-        "🪪 <b>Saved ID Photo</b>",
-        f"Status: <b>{'✅ Saved' if has_photo else '❌ Not set'}</b>",
-        "",
-        "<i>Send 1 photo once. It stays saved and will be uploaded automatically into both photo slots whenever a site asks for ID photos.</i>",
+        "🪪 <b>Backup ID Photos</b>",
+        f"Saved: <b>{len(photos)}</b> ({ready_cnt} ready, {cd_cnt} on 5-day cooldown)",
+        "<i>Failed photos stay saved on a 5-day cooldown (auto-resets on day 6, or reset manually anytime). Up to 3 tries per sign up.</i>",
     ]
-    rows = [[B("📤 Upload / Change ID Photo" if has_photo else "📤 Upload ID Photo", callback_data="idphoto:set")]]
-    if has_photo:
-        rows.append([
-            B("👁 Preview Photo", callback_data="idphoto:view"),
-            B("🗑 Delete Photo", callback_data="idphoto:del"),
-        ])
+    rows = []
+    if photos:
+        lines.append("")
+        for i, item in enumerate(photos):
+            pid = item["id"]
+            rem = store.id_photo_cooldown_remaining(pid, s, now)
+            added = item.get("added_at") or ""
+            label = f"ID Photo #{i + 1}" + (f" ({added})" if added else "")
+            if rem > 0:
+                status = f"⏳ Cooldown ({fmt_cooldown(rem)})"
+                row = [
+                    B(f"👁 #{i + 1}", callback_data=f"idphoto:view:{i}"),
+                    B(f"🔓 Reset #{i + 1}", callback_data=f"idphoto:clearcd:{i}"),
+                    B(f"🗑 Del #{i + 1}", callback_data=f"idphoto:del:{i}"),
+                ]
+            elif pid == active_id:
+                status = "✅ Active"
+                row = [
+                    B(f"👁 #{i + 1}", callback_data=f"idphoto:view:{i}"),
+                    B(f"🗑 Del #{i + 1}", callback_data=f"idphoto:del:{i}"),
+                ]
+            else:
+                status = "🟢 Ready (backup)"
+                row = [
+                    B(f"✅ Use #{i + 1}", callback_data=f"idphoto:use:{i}"),
+                    B(f"👁 #{i + 1}", callback_data=f"idphoto:view:{i}"),
+                    B(f"🗑 Del #{i + 1}", callback_data=f"idphoto:del:{i}"),
+                ]
+            lines.append(f"{i + 1}. <b>{esc(label)}</b> — {status}")
+            rows.append(row)
+    else:
+        lines.append("\nNo ID photos saved yet. Tap <b>Add ID Photo(s)</b> to add your primary and backup photos.")
+    if cd_cnt > 0:
+        rows.append([B(f"🔓 Reset All Cooldowns ({cd_cnt})", callback_data="idphoto:clearall")])
+    rows.append([B("➕ Add ID Photo(s)", callback_data="idphoto:add")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit=edit)
 
@@ -1120,7 +1162,14 @@ async def show_ready(update, context):
     su = context.user_data["su"]
     d = su["data"]
     name = d.get("name") or " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x)
-    id_txt = "Saved ✅ (both slots)" if d.get("id_photo") else "Skip / Ask when needed"
+    id_txt = "Skip / Ask when needed"
+    if d.get("id_photo"):
+        cur_pid = d.get("id_photo_id") or ""
+        backups = sum(
+            1 for x in store.list_id_photos()
+            if x["id"] != cur_pid and store.id_photo_cooldown_remaining(x) == 0
+        )
+        id_txt = "Ready ✅" + (f" (+{backups} backup{'s' if backups != 1 else ''})" if backups else "")
     text = ("🧾 <b>Ready to Start</b>\n"
             f"🔗 {esc(su['url'])}\n📧 {esc(su['email'])}\n"
             f"👤 Name: {esc(name) or 'Ask when needed'}\n"
@@ -1201,9 +1250,11 @@ async def handle_profile_text(update, context, text):
 
 async def ask_idphoto(update, context):
     context.user_data["await"] = "su_idphoto"
+    avail = store.get_available_id_photo()
     rows = []
-    if store.has_id_photo():
-        rows.append([B("♻️ Use saved ID photo", callback_data="su:idphoto_last")])
+    if avail:
+        ready_cnt = sum(1 for x in store.list_id_photos() if store.id_photo_cooldown_remaining(x) == 0)
+        rows.append([B(f"♻️ Use ready ID photo ({ready_cnt} ready)", callback_data="su:idphoto_last")])
     rows.append([B("⏭ Skip", callback_data="su:idphoto_skip")])
     await reply(update, ID_PHOTO_PROMPT, M(rows), kind="prompt")
 
@@ -1420,29 +1471,45 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_model_menu(update, context)
 
     elif data == "idphoto:menu":
+        ud["await"] = None
         await show_idphoto_menu(update, context, edit=True)
-    elif data == "idphoto:set":
-        ud["await"] = "idphoto_set"
+    elif data == "idphoto:add":
+        ud["await"] = "idphoto_add"
         await reply(
             update,
-            "📤 Send <b>1 ID photo</b> now (as a photo or image file).\n"
-            "<i>It will stay saved and be uploaded into both photo slots on every sign up.</i>",
-            M([[B("◀️ Back to ID Photo", callback_data="idphoto:menu")]]),
+            IDPHOTO_ADD_PROMPT,
+            M([[B("✅ Done / Back to ID Photos", callback_data="idphoto:menu")]]),
             kind="prompt",
         )
-    elif data == "idphoto:view":
-        path = store.get_id_photo_path()
-        if path:
-            with open(path, "rb") as fh:
-                m = await update.get_bot().send_photo(
-                    update.effective_chat.id, fh, caption="🪪 Currently saved ID photo (used for both slots)."
-                )
-            delete_later(m, INFO_DELETE)
-        else:
-            await reply(update, "❌ No ID photo saved yet.", kind="temp")
-    elif data == "idphoto:del":
-        store.delete_id_photo()
-        await reply(update, "🗑 Saved ID photo deleted.", kind="temp")
+    elif data.startswith("idphoto:use:"):
+        idx = int(data.split(":")[2])
+        photos = store.list_id_photos()
+        if 0 <= idx < len(photos):
+            store.set("active_id_photo", photos[idx]["id"])
+        await show_idphoto_menu(update, context, edit=True)
+    elif data.startswith("idphoto:view:"):
+        idx = int(data.split(":")[2])
+        photos = store.list_id_photos()
+        if 0 <= idx < len(photos):
+            fp = store.id_photo_path(photos[idx])
+            if fp:
+                with open(fp, "rb") as fh:
+                    m = await update.get_bot().send_photo(
+                        update.effective_chat.id, fh, caption=f"🪪 Saved ID Photo #{idx + 1}"
+                    )
+                delete_later(m, INFO_DELETE)
+    elif data.startswith("idphoto:clearcd:"):
+        idx = int(data.split(":")[2])
+        photos = store.list_id_photos()
+        if 0 <= idx < len(photos):
+            store.clear_id_photo_cooldown(photos[idx])
+        await show_idphoto_menu(update, context, edit=True)
+    elif data == "idphoto:clearall":
+        store.clear_all_id_photo_cooldowns()
+        await show_idphoto_menu(update, context, edit=True)
+    elif data.startswith("idphoto:del:"):
+        idx = int(data.split(":")[2])
+        store.remove_id_photo(idx)
         await show_idphoto_menu(update, context, edit=True)
 
     elif data == "proxy:menu":
@@ -1549,9 +1616,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, "This sign up has expired. Please start again.", kb_main())
             return
         if data == "su:idphoto_last":
-            path = store.get_id_photo_path()
-            if path:
-                ud["su"]["data"]["id_photo"] = path
+            avail = store.get_available_id_photo()
+            if avail:
+                fp = store.id_photo_path(avail)
+                if fp:
+                    ud["su"]["data"]["id_photo"] = fp
+                    ud["su"]["data"]["id_photo_id"] = avail["id"]
         if ud["su"]["data"].get("referral_code"):
             ud["await"] = "su_notes"
             await show_ready(update, context)
@@ -1635,9 +1705,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if s_now.get("auto_saved_details"):
             d = ud["su"]["data"]
             d.update(s_now.get("last_profile") or {})
-            id_path = store.get_id_photo_path()
-            if id_path:
-                d["id_photo"] = id_path
+            avail_id = store.get_available_id_photo(data=s_now)
+            if avail_id:
+                fp = store.id_photo_path(avail_id, data=s_now)
+                if fp:
+                    d["id_photo"] = fp
+                    d["id_photo_id"] = avail_id["id"]
             last_ref = (s_now.get("last_referral") or "").strip()
             if last_ref:
                 d["referral_code"] = last_ref
@@ -1655,11 +1728,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
               + [[B("⏭ Skip", callback_data="su:idphoto_skip")]]),
             kind="prompt",
         )
-    elif waiting == "idphoto_set":
+    elif waiting == "idphoto_add":
         await reply(
             update,
-            "📷 Please send an <b>image / photo</b> to save as your ID photo.",
-            M([[B("◀️ Back to ID Photo", callback_data="idphoto:menu")]]),
+            "📷 Send one or more <b>ID photos</b> (or tap Done below).",
+            M([[B("✅ Done / Back to ID Photos", callback_data="idphoto:menu")]]),
             kind="prompt",
         )
     elif waiting == "su_referral":
@@ -1706,19 +1779,23 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await delete_now(update.get_bot(), update.effective_chat.id,
                          [PROMPT_MSGS.pop(update.effective_chat.id)])
 
-    # 2) Saving ID photo from main menu
-    if waiting == "idphoto_set":
-        store.save_id_photo(photo_bytes)
-        ud["await"] = None
-        await reply(update, "✅ ID photo saved! It will be reused in both slots on every sign up.", kind="temp")
-        await show_idphoto_menu(update, context, edit=False)
+    # 2) Adding one or more backup ID photos from main menu (stays in add mode until Done)
+    if waiting == "idphoto_add":
+        entry, total = store.add_id_photo(photo_bytes)
+        await reply(
+            update,
+            f"✅ Saved as <b>ID Photo #{total}</b>. Send another backup photo, or tap Done.",
+            M([[B("✅ Done / Back to ID Photos", callback_data="idphoto:menu")]]),
+            kind="prompt",
+        )
         return
 
     # 3) Saving ID photo during sign up setup
     if waiting == "su_idphoto" and "su" in ud:
-        path = store.save_id_photo(photo_bytes)
-        ud["su"]["data"]["id_photo"] = path
-        await reply(update, "✅ ID photo saved for this & future sign ups.", kind="temp")
+        entry, total = store.add_id_photo(photo_bytes)
+        ud["su"]["data"]["id_photo"] = store.id_photo_path(entry)
+        ud["su"]["data"]["id_photo_id"] = entry["id"]
+        await reply(update, f"✅ Saved as ID Photo #{total} for this & future sign ups.", kind="temp")
         if ud["su"]["data"].get("referral_code"):
             ud["await"] = "su_notes"
             await show_ready(update, context)

@@ -34,11 +34,18 @@ OPTIONAL_NAME_KEYS = {"first_name", "last_name", "name"}
 WAITLIST_RE = re.compile(r"\bwait\s*list\b", re.I)
 
 
+MAX_ID_ATTEMPTS_PER_RUN = 3
 ID_ALT_OR_FAIL_RE = re.compile(
-    r"(try\s+another|another\s+(method|way|option|id)|different\s+(method|way|id)"
-    r"|couldn['’]?t\s+verify|could\s+not\s+verify|unable\s+to\s+verify"
+    r"(we\s+couldn['’]?t\s+confirm\s+your\s+age|couldn['’]?t\s+confirm\s+your\s+age"
+    r"|try\s+another\s+method|try\s+another\s+way|another\s+(method|way|option|id)"
+    r"|different\s+(method|way|id)|couldn['’]?t\s+verify|could\s+not\s+verify|unable\s+to\s+verify"
     r"|verification\s+(failed|unsuccessful|rejected)|id\s+(rejected|invalid|not\s+accepted)"
-    r"|use\s+a\s+credit\s+card|try\s+again\s+later|something\s+went\s+wrong)",
+    r"|try\s+again\s+later|something\s+went\s+wrong)",
+    re.I,
+)
+TOO_MANY_ID_ATTEMPTS_RE = re.compile(
+    r"(too\s+many\s+(failed\s+)?(attempts|tries|requests)|try\s+again\s+later"
+    r"|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded)|no\s+more\s+attempts)",
     re.I,
 )
 
@@ -202,6 +209,8 @@ class SignupJob:
         self.steps: list[dict] = []
         self.page = None
         self.notify_photo = notify_photo
+        self._tried_id_photo_ids: set[str] = set()
+        self._id_attempts: int = 0
 
     # ------------------------------------------------------------ data
 
@@ -239,7 +248,7 @@ class SignupJob:
     def _known_data(self) -> str:
         out = []
         for k in sorted(self.data):
-            if k.startswith("dob_"):
+            if k.startswith("dob_") or k == "id_photo_id":
                 continue
             out.append(f"{k}=(provided)" if k in pf.SECRET_KEYS else f"{k}={self.data[k]}")
         if "dob" in self.data:
@@ -285,22 +294,37 @@ class SignupJob:
             pass
         return False
 
-    # ------------------------------------------------------------ ID photo verification wait
+    # ------------------------------------------------------------ ID photo verification & backup failover
 
-    async def _wait_after_id_upload(self, before_sig: str, before_url: str) -> bool:
-        """Hold up to 60s after submitting ID photos.
+    def _current_id_photo_id(self) -> str:
+        pid = str(self.data.get("id_photo_id") or "").strip()
+        if pid:
+            return pid
+        cur_path = str(self.data.get("id_photo") or "").strip()
+        if cur_path:
+            for item in store.list_id_photos():
+                if store.id_photo_path(item) == cur_path:
+                    self.data["id_photo_id"] = item["id"]
+                    return item["id"]
+        return ""
 
-        - If an enabled Continue button appears within 60s -> click it right away and proceed.
-        - If an alternative/error option ("another", "try again", "failed"...) appears -> stop & notify user.
-        - If 60s elapse without Continue -> stop & notify user with screenshot.
+    async def _poll_single_id_attempt(self, before_sig: str, before_url: str, attempt_num: int) -> tuple[str, str]:
+        """Poll up to 60s for a single ID photo submission.
+
+        Returns (status, detail):
+          - ("ok", "")              -> Continue appeared & clicked (or home/welcome reached)
+          - ("failed_retry", hint)  -> "We couldn't confirm your age" / "Try another method" appeared
+          - ("blocked", reason)     -> Too many attempts / site refused further tries
+          - ("timeout", reason)     -> 60s elapsed without Continue
         """
         max_wait = 60.0
-        await self.progress("⏳ ID photos submitted — waiting up to 60s for Continue button…")
+        await self.progress(
+            f"⏳ ID photos submitted (attempt {attempt_num}/{MAX_ID_ATTEMPTS_PER_RUN}) — waiting up to 60s for Continue…"
+        )
         start = time.monotonic()
         deadline = start + max_wait
         notified_30 = False
 
-        # Give the upload submission a moment to start processing
         await asyncio.sleep(4.0)
         while time.monotonic() < deadline:
             if await self._page_is_waitlist():
@@ -308,7 +332,9 @@ class SignupJob:
             elapsed = time.monotonic() - start
             if not notified_30 and elapsed >= 30.0:
                 notified_30 = True
-                await self.progress("⏳ Still waiting for Continue button (30s/60s)…")
+                await self.progress(
+                    f"⏳ Still waiting for Continue (30s/60s, attempt {attempt_num}/{MAX_ID_ATTEMPTS_PER_RUN})…"
+                )
             try:
                 sig = await br.page_signature(self.page)
                 cur_url = getattr(self.page, "url", "") or ""
@@ -317,11 +343,10 @@ class SignupJob:
                 if changed:
                     body_txt = await self.page.inner_text("body", timeout=1000)
                     body_low = body_txt.lower()
-                    # Already reached home/welcome/redeem screen
                     if any(k in body_low for k in ("get started", "redeem invite code", "redeem your code")):
                         await asyncio.sleep(1.0)
-                        return True
-                    # Check for an enabled, visible Continue button FIRST
+                        return "ok", ""
+                    # 1. Check for enabled Continue button first
                     btns = self.page.locator("button, [role=button]").filter(
                         has_text=re.compile(r"^\s*continue\s*$", re.I)
                     )
@@ -335,23 +360,242 @@ class SignupJob:
                                 await br.smart_click(self.page, b)
                                 await br.settle(self.page)
                                 await asyncio.sleep(1.5)
-                                return True
-                    # If no Continue button, check whether an alternative/error screen appeared instead
+                                return "ok", ""
+                    # 2. Check for too-many-attempts hard block
+                    if TOO_MANY_ID_ATTEMPTS_RE.search(body_low):
+                        return "blocked", "Site stopped allowing further ID attempts (too many attempts)."
+                    # 3. Check for "We couldn't confirm your age" / "Try another method"
                     if file_cnt == 0 and ID_ALT_OR_FAIL_RE.search(body_low):
                         m = ID_ALT_OR_FAIL_RE.search(body_low)
-                        hint = m.group(0) if m else "another option"
-                        raise _IdVerifyStopped(
-                            f"ID verification did not show Continue — page showed '{hint}'. Check screenshot for next step."
-                        )
-            except (_WaitlistStop, _IdVerifyStopped):
+                        hint = m.group(0) if m else "We couldn't confirm your age"
+                        return "failed_retry", hint
+            except _WaitlistStop:
                 raise
             except Exception:  # noqa: BLE001
                 pass
             await asyncio.sleep(2.0)
 
-        raise _IdVerifyStopped(
-            "Waited 60 seconds after uploading ID photos, but no Continue button appeared. Check screenshot for next step."
+        return "timeout", "Waited 60 seconds after uploading ID photos, but no Continue button appeared."
+
+    async def _resubmit_backup_id_photo(self, photo_path: str) -> tuple[str, str]:
+        """Click 'Try another method' -> (Upload ID if shown) -> 1st option -> Continue -> upload backup to both slots -> Continue."""
+        # 1. Click "Try another method"
+        try_btn = self.page.locator("button, [role=button], a").filter(
+            has_text=re.compile(r"try\s+another\s+method", re.I)
+        ).first
+        if await try_btn.count() == 0 or not await try_btn.is_visible():
+            raise _IdVerifyStopped(
+                "ID verification failed and no 'Try another method' button was available (site did not allow retry)."
+            )
+        await br.smart_click(self.page, try_btn)
+        await br.settle(self.page)
+        await asyncio.sleep(1.5)
+
+        if await self._page_is_waitlist():
+            raise _WaitlistStop()
+
+        body_low = (await self.page.inner_text("body", timeout=1500)).lower()
+        if TOO_MANY_ID_ATTEMPTS_RE.search(body_low):
+            raise _IdVerifyStopped("ID verification failed — site blocked further attempts.")
+
+        # 2. If it returned to "Confirm your age" (Upload ID photos vs Use a credit card), click "Upload ID photos"
+        upload_id_btn = self.page.locator("button, [role=button], a, div").filter(
+            has_text=re.compile(r"upload\s+id", re.I)
         )
+        if "upload id" in body_low:
+            clicked_uid = False
+            u_cnt = await upload_id_btn.count()
+            for idx in range(u_cnt - 1, -1, -1):
+                cand = upload_id_btn.nth(idx)
+                try:
+                    if await cand.is_visible():
+                        txt = (await cand.inner_text(timeout=600)).strip()
+                        if len(txt) <= 80:
+                            if not await cand.is_enabled():
+                                raise _IdVerifyStopped(
+                                    "Site disabled 'Upload ID photos' — no further ID retries allowed."
+                                )
+                            await br.smart_click(self.page, cand)
+                            await br.settle(self.page)
+                            await asyncio.sleep(1.5)
+                            clicked_uid = True
+                            break
+                except _IdVerifyStopped:
+                    raise
+                except Exception:  # noqa: BLE001
+                    continue
+            if not clicked_uid:
+                raise _IdVerifyStopped("Could not click 'Upload ID photos' for retry.")
+        elif "use a credit card" in body_low:
+            # Site removed the ID upload option after previous tries
+            raise _IdVerifyStopped(
+                "ID verification failed — site no longer offers 'Upload ID photos' for another attempt."
+            )
+
+        # 3. On the 2-option ID type selection page (if file inputs are not yet visible), pick the FIRST option -> Continue
+        file_cnt = await self.page.locator('input[type="file"]').count()
+        if file_cnt == 0:
+            selected_opt = False
+            # 3a. Try first visible radio input or role=radio
+            radios = self.page.locator('input[type="radio"], [role="radio"]')
+            r_cnt = await radios.count()
+            for idx in range(r_cnt):
+                r = radios.nth(idx)
+                try:
+                    if await r.is_visible():
+                        await br.smart_click(self.page, r)
+                        selected_opt = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            # 3b. Otherwise click the first visible option button/label/card (excluding nav/close/continue)
+            if not selected_opt:
+                opt_idx = await self.page.evaluate(r"""() => {
+                    const skip = /^(continue|confirm|next|back|cancel|close|submit|try another method|×|x)$/i;
+                    const els = [...document.querySelectorAll('button, [role=button], label, [role=option]')];
+                    for (let i = 0; i < els.length; i++) {
+                        const el = els[i];
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        if (r.width < 40 || r.height < 24 || st.visibility === 'hidden' || st.display === 'none') continue;
+                        const t = (el.innerText || '').trim();
+                        if (!t || t.length > 120 || skip.test(t)) continue;
+                        return i;
+                    }
+                    return -1;
+                }""")
+                if isinstance(opt_idx, int) and opt_idx >= 0:
+                    opt_loc = self.page.locator("button, [role=button], label, [role=option]").nth(opt_idx)
+                    await br.smart_click(self.page, opt_loc)
+                    selected_opt = True
+            await asyncio.sleep(0.8)
+
+            # Click Continue / Confirm to proceed to the 2-photo upload page
+            cont_btns = self.page.locator("button, [role=button]").filter(
+                has_text=re.compile(r"^\s*(continue|confirm|next)\s*$", re.I)
+            )
+            c_cnt = await cont_btns.count()
+            for idx in range(c_cnt - 1, -1, -1):
+                cb = cont_btns.nth(idx)
+                try:
+                    if await cb.is_visible() and await cb.is_enabled():
+                        await br.smart_click(self.page, cb)
+                        await br.settle(self.page)
+                        await asyncio.sleep(1.5)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+
+        # 4. Upload the backup ID photo into BOTH photo slots (front & back)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if await self.page.locator('input[type="file"]').count() > 0:
+                break
+            await asyncio.sleep(0.5)
+
+        file_inputs = self.page.locator('input[type="file"]')
+        f_cnt = await file_inputs.count()
+        if f_cnt >= 2:
+            await file_inputs.nth(0).set_input_files(photo_path, timeout=10000)
+            await asyncio.sleep(0.7)
+            await file_inputs.nth(1).set_input_files(photo_path, timeout=10000)
+            await asyncio.sleep(1.0)
+        elif f_cnt == 1:
+            await file_inputs.nth(0).set_input_files(photo_path, timeout=10000)
+            await asyncio.sleep(1.0)
+            if await self.page.locator('input[type="file"]').count() >= 2:
+                await self.page.locator('input[type="file"]').nth(1).set_input_files(photo_path, timeout=10000)
+                await asyncio.sleep(1.0)
+        else:
+            # Fallback: click visible front/back upload buttons via smart_upload
+            up_btns = self.page.locator("button, [role=button], label").filter(
+                has_text=re.compile(r"(front|back|upload|add\s+photo|choose)", re.I)
+            )
+            u_cnt = await up_btns.count()
+            uploaded_any = 0
+            for idx in range(min(u_cnt, 2)):
+                try:
+                    await br.smart_upload(self.page, up_btns.nth(idx), photo_path)
+                    uploaded_any += 1
+                except Exception:  # noqa: BLE001
+                    continue
+            if uploaded_any == 0:
+                raise _IdVerifyStopped("Could not find photo upload slots when retrying with backup ID photo.")
+
+        # 5. Click Continue to submit the backup photos
+        before_sig = await br.page_signature(self.page)
+        before_url = getattr(self.page, "url", "") or ""
+        submit_btns = self.page.locator("button, [role=button]").filter(
+            has_text=re.compile(r"^\s*(continue|confirm|submit)\s*$", re.I)
+        )
+        s_cnt = await submit_btns.count()
+        clicked_submit = False
+        for idx in range(s_cnt - 1, -1, -1):
+            sb = submit_btns.nth(idx)
+            try:
+                if await sb.is_visible() and await sb.is_enabled():
+                    await br.smart_click(self.page, sb)
+                    await br.settle(self.page)
+                    clicked_submit = True
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if not clicked_submit:
+            raise _IdVerifyStopped("Could not click Continue after uploading backup ID photo.")
+        return before_sig, before_url
+
+    async def _wait_after_id_upload(self, before_sig: str, before_url: str) -> bool:
+        """Hold up to 60s after ID photo submission; on failure, cooldown photo (5d) and retry with backups (max 3)."""
+        cur_before_sig, cur_before_url = before_sig, before_url
+        while True:
+            self._id_attempts += 1
+            cur_pid = self._current_id_photo_id()
+            if cur_pid:
+                self._tried_id_photo_ids.add(cur_pid)
+
+            status, detail = await self._poll_single_id_attempt(
+                cur_before_sig, cur_before_url, self._id_attempts
+            )
+            if status == "ok":
+                return True
+
+            # Any non-ok outcome puts the failed photo on 5-day cooldown (while keeping it saved)
+            if cur_pid:
+                store.set_id_photo_cooldown(cur_pid)
+
+            if status == "blocked":
+                raise _IdVerifyStopped(
+                    f"{detail} Failed ID photo put on 5-day cooldown (attempt {self._id_attempts}/{MAX_ID_ATTEMPTS_PER_RUN})."
+                )
+            if status == "timeout":
+                raise _IdVerifyStopped(
+                    f"{detail} Failed ID photo put on 5-day cooldown. Check screenshot for next step."
+                )
+
+            # status == "failed_retry" ("We couldn't confirm your age" / "Try another method")
+            if self._id_attempts >= MAX_ID_ATTEMPTS_PER_RUN:
+                raise _IdVerifyStopped(
+                    f"ID verification failed after {MAX_ID_ATTEMPTS_PER_RUN} attempts — all failed photos put on 5-day cooldown."
+                )
+
+            nxt = store.next_backup_id_photo(cur_pid, exclude_ids=self._tried_id_photo_ids)
+            if not nxt:
+                raise _IdVerifyStopped(
+                    f"ID verification failed ({detail}) — failed photo put on 5-day cooldown and no ready backup ID photos remain."
+                )
+            nxt_path = store.id_photo_path(nxt)
+            if not nxt_path:
+                raise _IdVerifyStopped(
+                    "ID verification failed — next backup ID photo file was missing on disk."
+                )
+
+            self.data["id_photo"] = nxt_path
+            self.data["id_photo_id"] = nxt["id"]
+            await self.progress(
+                f"🔄 ID photo failed (5-day cooldown). Clicking 'Try another method' & retrying with backup "
+                f"({self._id_attempts + 1}/{MAX_ID_ATTEMPTS_PER_RUN})…"
+            )
+            cur_before_sig, cur_before_url = await self._resubmit_backup_id_photo(nxt_path)
 
     # ------------------------------------------------------------ deterministic referral redemption
 
