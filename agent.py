@@ -34,8 +34,21 @@ OPTIONAL_NAME_KEYS = {"first_name", "last_name", "name"}
 WAITLIST_RE = re.compile(r"\bwait\s*list\b", re.I)
 
 
+ID_ALT_OR_FAIL_RE = re.compile(
+    r"(try\s+another|another\s+(method|way|option|id)|different\s+(method|way|id)"
+    r"|couldn['’]?t\s+verify|could\s+not\s+verify|unable\s+to\s+verify"
+    r"|verification\s+(failed|unsuccessful|rejected)|id\s+(rejected|invalid|not\s+accepted)"
+    r"|use\s+a\s+credit\s+card|try\s+again\s+later|something\s+went\s+wrong)",
+    re.I,
+)
+
+
 class _WaitlistStop(Exception):
     """Internal signal to immediately cancel a sign up when a waitlist page appears."""
+
+
+class _IdVerifyStopped(Exception):
+    """Internal signal when ID verification shows an alternative/error option or times out after 60s."""
 
 
 ACTION_LABEL = {
@@ -125,9 +138,10 @@ SITE RULES
   3. On the photo upload screen (asking for 2 photos, e.g. front and back of ID), use the "upload" action
      with value "{{id_photo}}" on BOTH photo upload slots/buttons (use the exact same {{id_photo}} for both),
      then click "Continue".
-  4. After clicking "Continue" to submit the ID photos, the site takes 30 to 60 seconds to process before
-     the next "Continue" button appears. If it is still processing/loading, use {"action": "wait", "seconds": 15}
-     until the "Continue" button is visible and enabled, then click "Continue" and continue normally.
+  4. After clicking "Continue" to submit the ID photos, the bot automatically holds up to 60 seconds for the
+     next "Continue" button. If the "Continue" button is visible and enabled, click "Continue". If instead an
+     error or alternative option ("Try another method", "Use another...", "Verification failed", etc.) appears,
+     immediately call fail and describe what appeared so the user can decide the next step.
   If no "Confirm your age" page appears, do NOT look for or click any ID upload option — continue normally.
 - Welcome / Get started screen: if a welcome/terms screen appears with a blue "Continue" button at the bottom,
   click "Continue" to enter the main app/home page.
@@ -138,14 +152,15 @@ SITE RULES
 - Email already registered: fail and say so.
 - Referral / invite code redemption: IF referral_code is present in KNOWN DATA, do NOT return done on
   the welcome or home page yet. After clicking "Continue" into the home/chat page, complete these exact steps:
-  1. Click the 2-line horizontal menu icon ("=") at the BOTTOM-LEFT corner of the screen (directly below the
-     download icon; never the top-left Chats menu). If the "=" icon is not listed, press "Control+," to open Settings.
+  1. Open Settings: click the bottom-left 2-line/2-dot corner icon (look for pos="bottom-left" in ELEMENTS,
+     directly below the download icon; NEVER call click without a valid numeric id from ELEMENTS). If you are
+     unsure which id it is, use {"action": "press", "value": "Control+,"} to open Settings directly.
   2. In the popup menu (Keyboard shortcuts, Download apps, Report an issue, Settings), click "Settings".
-  3. Inside the Settings modal, click "Redeem invite code" (right above "Language").
+  3. Inside the Settings modal, click "Redeem invite code" / "Redeem your code" (right above "Language").
   4. In the "Redeem a code" modal (6 split one-character boxes), ALWAYS use "type" (key by key, NEVER "fill")
-     on the FIRST box with {{referral_code}}, then click the blue "Confirm" button.
-  5. Wait for the confirmation/result page after clicking "Confirm" to load, then return done (the final
-     screenshot of that page will be sent to the user).
+     on the FIRST box with {{referral_code}}, then click "Confirm" (or "Continue").
+  5. Wait for the confirmation/result page after clicking "Confirm"/"Continue" to load, then return done (the
+     final screenshot of that page will be sent to the user).
 - done as soon as the account clearly exists (dashboard/home screen) — UNLESS referral_code is in KNOWN DATA,
   in which case click through the welcome screen, redeem {{referral_code}}, confirm it, wait for the result
   page to appear, and THEN return done. Optional onboarding questions are not needed.
@@ -273,35 +288,40 @@ class SignupJob:
     # ------------------------------------------------------------ ID photo verification wait
 
     async def _wait_after_id_upload(self, before_sig: str, before_url: str) -> bool:
-        """Hold 30-60s+ after submitting ID photos until the post-verification Continue button appears."""
-        is_slow = sys.platform.startswith("linux")
-        max_wait = 90.0 if is_slow else 75.0
-        await self.progress("⏳ ID photos submitted — waiting 30–60s for Continue button…")
+        """Hold up to 60s after submitting ID photos.
+
+        - If an enabled Continue button appears within 60s -> click it right away and proceed.
+        - If an alternative/error option ("another", "try again", "failed"...) appears -> stop & notify user.
+        - If 60s elapse without Continue -> stop & notify user with screenshot.
+        """
+        max_wait = 60.0
+        await self.progress("⏳ ID photos submitted — waiting up to 60s for Continue button…")
         start = time.monotonic()
         deadline = start + max_wait
         notified_30 = False
 
         # Give the upload submission a moment to start processing
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(4.0)
         while time.monotonic() < deadline:
             if await self._page_is_waitlist():
                 raise _WaitlistStop()
             elapsed = time.monotonic() - start
             if not notified_30 and elapsed >= 30.0:
                 notified_30 = True
-                await self.progress("⏳ Still holding for verification (30s)…")
+                await self.progress("⏳ Still waiting for Continue button (30s/60s)…")
             try:
                 sig = await br.page_signature(self.page)
                 cur_url = getattr(self.page, "url", "") or ""
                 file_cnt = await self.page.locator('input[type="file"]').count()
                 changed = (sig != before_sig) or (cur_url != before_url) or (file_cnt == 0)
                 if changed:
-                    body_low = (await self.page.inner_text("body", timeout=1000)).lower()
-                    # Check if we already reached welcome/home/redeem screen
-                    if any(k in body_low for k in ("get started", "redeem invite code")):
-                        await asyncio.sleep(1.5)
+                    body_txt = await self.page.inner_text("body", timeout=1000)
+                    body_low = body_txt.lower()
+                    # Already reached home/welcome/redeem screen
+                    if any(k in body_low for k in ("get started", "redeem invite code", "redeem your code")):
+                        await asyncio.sleep(1.0)
                         return True
-                    # Look for an enabled, visible Continue button after upload processing finishes
+                    # Check for an enabled, visible Continue button FIRST
                     btns = self.page.locator("button, [role=button]").filter(
                         has_text=re.compile(r"^\s*continue\s*$", re.I)
                     )
@@ -309,19 +329,151 @@ class SignupJob:
                     for idx in range(cnt):
                         b = btns.nth(idx)
                         if await b.is_visible() and await b.is_enabled():
-                            # Make sure we are no longer on the same photo-upload screen
                             still_upload = file_cnt >= 2 and sig == before_sig
                             if not still_upload:
-                                await self.progress(f"✅ Continue button appeared ({int(elapsed)}s)!")
-                                await asyncio.sleep(1.2)
+                                await self.progress(f"✅ Continue button appeared ({int(elapsed)}s) — clicking Continue…")
+                                await br.smart_click(self.page, b)
+                                await br.settle(self.page)
+                                await asyncio.sleep(1.5)
                                 return True
-            except _WaitlistStop:
+                    # If no Continue button, check whether an alternative/error screen appeared instead
+                    if file_cnt == 0 and ID_ALT_OR_FAIL_RE.search(body_low):
+                        m = ID_ALT_OR_FAIL_RE.search(body_low)
+                        hint = m.group(0) if m else "another option"
+                        raise _IdVerifyStopped(
+                            f"ID verification did not show Continue — page showed '{hint}'. Check screenshot for next step."
+                        )
+            except (_WaitlistStop, _IdVerifyStopped):
                 raise
             except Exception:  # noqa: BLE001
                 pass
-            await asyncio.sleep(2.5)
-        await self.progress("⚠️ 60s+ wait finished — checking page to continue…")
-        return False
+            await asyncio.sleep(2.0)
+
+        raise _IdVerifyStopped(
+            "Waited 60 seconds after uploading ID photos, but no Continue button appeared. Check screenshot for next step."
+        )
+
+    # ------------------------------------------------------------ deterministic referral redemption
+
+    async def _try_redeem_referral(self) -> bool:
+        """On the home page, open bottom-left corner menu -> Settings -> Redeem code -> enter code -> Confirm/Continue."""
+        code = (self.data.get("referral_code") or "").strip()
+        if not code:
+            return False
+        try:
+            # Step 0: If a Welcome screen with a Continue button is still shown, click it first
+            body_low = (await self.page.inner_text("body", timeout=1500)).lower()
+            if "welcome" in body_low or "get started" in body_low:
+                w_btn = self.page.locator("button, [role=button]").filter(
+                    has_text=re.compile(r"^\s*(continue|get started)\s*$", re.I)
+                ).first
+                if await w_btn.count() > 0 and await w_btn.is_visible():
+                    await self.progress("👉 Clicking Welcome Continue…")
+                    await br.smart_click(self.page, w_btn)
+                    await br.settle(self.page)
+                    await asyncio.sleep(1.5)
+
+            # Step 1: Check if Settings modal / Redeem option is already open; if not, open bottom-left menu -> Settings
+            redeem_re = re.compile(r"redeem.*(invite|your)?\s*code", re.I)
+            settings_re = re.compile(r"^\s*settings\s*$", re.I)
+
+            async def _click_redeem_option() -> bool:
+                loc = self.page.locator("button, [role=button], [role=menuitem], a, div, span").filter(
+                    has_text=redeem_re
+                )
+                cnt = await loc.count()
+                for i in range(cnt - 1, -1, -1):
+                    el = loc.nth(i)
+                    if await el.is_visible():
+                        txt = (await el.inner_text(timeout=800)).strip()
+                        if len(txt) <= 45:
+                            await br.smart_click(self.page, el)
+                            await asyncio.sleep(1.0)
+                            return True
+                return False
+
+            async def _click_settings_item() -> bool:
+                loc = self.page.locator("button, [role=button], [role=menuitem], a, li, div").filter(
+                    has_text=settings_re
+                )
+                cnt = await loc.count()
+                for i in range(cnt - 1, -1, -1):
+                    el = loc.nth(i)
+                    if await el.is_visible():
+                        await br.smart_click(self.page, el)
+                        await asyncio.sleep(1.0)
+                        return True
+                return False
+
+            if not await _click_redeem_option():
+                # Try clicking the lowest visible button at the bottom-left corner (the 2-line / 2-dot menu icon)
+                opened_settings = False
+                bl_idx = await self.page.evaluate(r"""() => {
+                    const btns = [...document.querySelectorAll('button, [role=button]')];
+                    let best = -1, bestY = -1;
+                    btns.forEach((b, i) => {
+                        const r = b.getBoundingClientRect();
+                        const st = getComputedStyle(b);
+                        if (r.width < 8 || r.height < 8 || st.visibility === 'hidden' || st.display === 'none') return;
+                        if (r.left < 120 && r.bottom > window.innerHeight - 150) {
+                            if (r.bottom > bestY) { bestY = r.bottom; best = i; }
+                        }
+                    });
+                    return best;
+                }""")
+                if isinstance(bl_idx, int) and bl_idx >= 0:
+                    await self.progress("⚙️ Opening bottom-left menu → Settings…")
+                    bl_btn = self.page.locator("button, [role=button]").nth(bl_idx)
+                    await br.smart_click(self.page, bl_btn)
+                    await asyncio.sleep(0.9)
+                    opened_settings = await _click_settings_item()
+                if not opened_settings:
+                    # Fallback: keyboard shortcut Control+,
+                    await self.progress("⚙️ Opening Settings (Ctrl+,)…")
+                    await self.page.keyboard.press("Control+,")
+                    await asyncio.sleep(1.2)
+                    await _click_settings_item()
+                if not await _click_redeem_option():
+                    return False
+
+            # Step 2: Type referral_code into the first visible code input box
+            await self.progress("🎁 Entering referral code…")
+            code_inp = self.page.locator(
+                'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"])'
+            )
+            inp_cnt = await code_inp.count()
+            target_inp = None
+            for i in range(inp_cnt):
+                cand = code_inp.nth(i)
+                if await cand.is_visible():
+                    target_inp = cand
+                    break
+            if target_inp is None:
+                return False
+            await br.smart_click(self.page, target_inp)
+            await self.page.keyboard.type(code, delay=45)
+            await asyncio.sleep(0.6)
+
+            # Step 3: Click Confirm / Continue
+            confirm_btn = self.page.locator("button, [role=button]").filter(
+                has_text=re.compile(r"^\s*(confirm|continue|redeem|submit)\s*$", re.I)
+            )
+            c_cnt = await confirm_btn.count()
+            clicked_confirm = False
+            for i in range(c_cnt - 1, -1, -1):
+                cb = confirm_btn.nth(i)
+                if await cb.is_visible() and await cb.is_enabled():
+                    await self.progress("✅ Confirming referral code…")
+                    await br.smart_click(self.page, cb)
+                    clicked_confirm = True
+                    break
+            if not clicked_confirm:
+                await self.page.keyboard.press("Enter")
+            await br.settle(self.page)
+            await asyncio.sleep(3.5)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     # ------------------------------------------------------------ recipe replay
 
@@ -417,7 +569,7 @@ class SignupJob:
                 loc = first_loc if idx == 0 else await br.resolve(self.page, dst["locator"], timeout=2000)
                 await br.do_action(self.page, dst["action"], loc, await self._value(dst.get("value", "")))
                 self.history.append(f"(recipe) deferred {dst['action']} {dst.get('desc', '')} -> ok")
-            except (asyncio.CancelledError, _WaitlistStop):
+            except (asyncio.CancelledError, _WaitlistStop, _IdVerifyStopped):
                 raise
             except Exception:  # noqa: BLE001
                 continue
@@ -589,7 +741,9 @@ class SignupJob:
                         if uploaded_id_on_page:
                             uploaded_id_on_page = False
                             just_submitted_id = True
-                            await self._wait_after_id_upload(before, before_url)
+                            if await self._wait_after_id_upload(before, before_url):
+                                # Continue was already clicked inside _wait_after_id_upload; skip duplicate Continue step
+                                skip_click = True
                         if await self._page_is_waitlist():
                             raise _WaitlistStop()
                         if deferred_names:
@@ -604,7 +758,7 @@ class SignupJob:
                 self.history.append(f"(recipe) {a} {st.get('desc', '')} -> ok")
                 misses = 0
                 step_pos += 1
-            except (asyncio.CancelledError, _WaitlistStop):
+            except (asyncio.CancelledError, _WaitlistStop, _IdVerifyStopped):
                 raise
             except Exception as e:  # noqa: BLE001
                 # 1. Try switching to another saved working variant that matches this page!
@@ -751,6 +905,11 @@ class SignupJob:
                             ai_uploaded_id = False
                             await self._wait_after_id_upload(before, before_url)
                             rec_step["_changed"] = True
+                            if self.data.get("referral_code"):
+                                if await self._try_redeem_referral():
+                                    return await self._finish(
+                                        True, "Account created and referral code redeemed."
+                                    )
                         if "{{code}}" in template.replace(" ", "") and await self._auto_advanced(before):
                             self.history.append(f"T{step}.{n} {action} code -> ok, the site continued "
                                                 "automatically (no Continue click needed)")
@@ -773,6 +932,9 @@ class SignupJob:
                 except _WaitlistStop:
                     await self.progress("⛔ Waitlist detected — stopping immediately.")
                     return await self._finish(False, "Stopped: waitlist page shown.")
+                except _IdVerifyStopped as ivs:
+                    await self.progress(f"⚠️ {ivs}")
+                    return await self._finish(False, str(ivs), save_recipe=False)
                 except Exception as e:  # noqa: BLE001
                     turn_errors += 1
                     self.history.append(f"T{step}.{n} {action} [{act.get('id', '')}] '{what}' "
@@ -794,6 +956,9 @@ class SignupJob:
                     continue
                 self.steps.append({k: v for k, v in st.items() if not k.startswith("_")})
             failed_turns = failed_turns + 1 if turn_errors else 0
+            if failed_turns == 2 and self.data.get("referral_code"):
+                if await self._try_redeem_referral():
+                    return await self._finish(True, "Account created and referral code redeemed.")
             if failed_turns >= 8:
                 return await self._finish(False, "Stopped after several consecutive failed actions.")
         return await self._finish(False, f"Stopped: not finished within {self.max_steps} steps.")
@@ -827,6 +992,11 @@ class SignupJob:
                 except _WaitlistStop:
                     await self.progress("⛔ Waitlist detected — stopping immediately.")
                     res = await self._finish(False, "Stopped: waitlist page shown.")
+                    res.used_recipe = True
+                    return res
+                except _IdVerifyStopped as ivs:
+                    await self.progress(f"⚠️ {ivs}")
+                    res = await self._finish(False, str(ivs), save_recipe=False)
                     res.used_recipe = True
                     return res
                 if replayed_ok:

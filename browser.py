@@ -229,6 +229,10 @@ _SNAPSHOT_JS = r"""
       disabled: !!el.disabled,
       in_view: isFile ? true : (r.top >= 0 && r.bottom <= window.innerHeight),
       file_index: thisFileIdx,
+      pos: (!isFile && !text && !label && !el.getAttribute('aria-label') && !el.getAttribute('placeholder'))
+        ? ((r.top > window.innerHeight * 0.65 ? 'bottom-' : (r.top < window.innerHeight * 0.35 ? 'top-' : 'mid-'))
+           + (r.left < window.innerWidth * 0.25 ? 'left' : (r.left > window.innerWidth * 0.75 ? 'right' : 'center')))
+        : '',
     });
   }
   const bodyText = (document.body ? document.body.innerText : '').replace(/\s+\n/g, '\n').slice(0, 1800);
@@ -267,6 +271,8 @@ def element_line(e: dict) -> str:
         bits.append(f' text="{e["text"]}"')
     if e.get("value"):
         bits.append(f' value="{e["value"]}"')
+    if e.get("pos"):
+        bits.append(f' pos="{e["pos"]}"')
     if e.get("options"):
         bits.append(f' options="{e["options"]}"')
     if e.get("expanded"):
