@@ -54,6 +54,10 @@ class _WaitlistStop(Exception):
     """Internal signal to immediately cancel a sign up when a waitlist page appears."""
 
 
+CARD_SUCCESS_RE = re.compile(
+    r"(payment\s+successful|card\s+(verified|confirmed|accepted|approved)|age\s+verified|verification\s+(successful|complete))",
+    re.I,
+)
 MAX_CARD_ATTEMPTS_PER_RUN = 3
 TOO_MANY_ATTEMPTS_RE = re.compile(
     r"(too\s+many\s+(failed\s+)?(attempts|tries|requests)|try\s+again\s+later|temporarily\s+(locked|blocked)|limit\s+(reached|exceeded))",
@@ -333,13 +337,21 @@ class SignupJob:
         return False
 
     async def _wait_card_confirm_failed(self, before_sig: str, before_url: str) -> bool:
-        """After clicking Confirm on a card form, wait up to ~8s. Return True if card failed."""
-        for _ in range(10):
+        """After clicking Confirm on a card form, wait up to ~12s. Return True ONLY if card failed."""
+        for _ in range(15):
             await asyncio.sleep(0.8)
             try:
                 body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
             except Exception:  # noqa: BLE001
                 body = ""
+            if CARD_SUCCESS_RE.search(body or ""):
+                # Wait briefly for the post-payment redirect (e.g. to "Get started...") before next step
+                for _ in range(8):
+                    await asyncio.sleep(0.6)
+                    if not await self._card_inputs_visible():
+                        break
+                await br.settle(self.page)
+                return False
             if CARD_ERROR_RE.search(body or ""):
                 return True
             still_on_card = await self._card_inputs_visible()
@@ -348,6 +360,13 @@ class SignupJob:
                 if cur_url != before_url or await br.page_signature(self.page) != before_sig:
                     await br.settle(self.page)
                     return False
+        try:
+            body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
+            if CARD_SUCCESS_RE.search(body or ""):
+                await br.settle(self.page)
+                return False
+        except Exception:  # noqa: BLE001
+            pass
         return await self._card_inputs_visible()
 
     async def _click_card_confirm(self, confirm_locator: dict | None) -> None:

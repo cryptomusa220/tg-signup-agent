@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import os
+import platform
 import re
 import socket
 import sys
@@ -32,7 +33,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "2.6"
+VERSION = "2.7"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -230,11 +231,28 @@ async def deny(update: Update):
         await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML)
 
 
+def device_label() -> str:
+    if sys.platform.startswith("win"):
+        return "💻 Windows PC"
+    mach = (platform.machine() or "").lower()
+    if (
+        "termux" in os.environ.get("PREFIX", "").lower()
+        or os.path.exists("/data/data/com.termux")
+        or "arm" in mach
+        or "aarch64" in mach
+    ):
+        return "📱 Phone (Termux)"
+    if sys.platform == "darwin":
+        return "💻 macOS"
+    return "🖥 Linux"
+
+
 def status_text() -> str:
     s = store.load()
     proxy = store.active_proxy_string()
     return (
         "📊 <b>Status</b>\n"
+        f"📲 Device: <b>{device_label()}</b>\n"
         f"🔑 API key: {'✅ Configured' if s['gemini_api_key'] else '❌ Not set'}\n"
         f"🤖 Main model: <code>{esc(s['main_model']) or 'Not set'}</code>\n"
         f"🛟 Backup model: <code>{esc(s['backup_model']) or 'Not set'}</code>\n"
