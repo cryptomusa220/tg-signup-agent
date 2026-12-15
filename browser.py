@@ -113,7 +113,7 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         ctx_kwargs.pop("timezone_id", None)
         ctx = await browser.new_context(**ctx_kwargs)
     page = await ctx.new_page()
-    page.set_default_timeout(15000)
+    page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
     try:
         await page.route("**/*", _abort_heavy_assets)
     except Exception:  # noqa: BLE001
@@ -297,7 +297,9 @@ def locator_spec(e: dict) -> dict:
     return {"css": tag}
 
 
-async def resolve(page: Page, spec: dict, timeout: int = 10000):
+async def resolve(page: Page, spec: dict, timeout: int | None = None):
+    if timeout is None:
+        timeout = 20000 if sys.platform.startswith("linux") else 12000
     if "css" in spec:
         loc = page.locator(spec["css"]).first
     else:
@@ -384,13 +386,14 @@ async def smart_click(page: Page, loc):
         await loc.scroll_into_view_if_needed(timeout=4000)
     except Exception:  # noqa: BLE001
         pass
+    click_ms = 12000 if sys.platform.startswith("linux") else 6000
     try:
-        await loc.click(timeout=6000)
+        await loc.click(timeout=click_ms)
         return
     except Exception:  # noqa: BLE001 - overlay, animation, zero size
         pass
     try:
-        await loc.click(timeout=3000, force=True)
+        await loc.click(timeout=5000, force=True)
         return
     except Exception:  # noqa: BLE001
         pass

@@ -9,6 +9,7 @@ site can replay the steps without the AI.
 """
 import asyncio
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -772,7 +773,11 @@ class SignupJob:
                         step_pos += 1
                         continue
                     await self.progress(f"📚 Recipe step {i}/{len(steps)}: {st.get('desc', a)}")
-                    timeout = 2500 if (is_opt_name or is_opt_card or len(variants) > 1) else 10000
+                    is_slow = sys.platform.startswith("linux")
+                    if is_opt_name or is_opt_card:
+                        timeout = 4000 if is_slow else 2500
+                    else:
+                        timeout = 20000 if is_slow else 12000
                     loc = await br.resolve(self.page, st["locator"], timeout=timeout)
                     before = await br.page_signature(self.page)
                     before_url = getattr(self.page, "url", "") or ""
@@ -832,8 +837,11 @@ class SignupJob:
                     self.history.append(f"(recipe) skipped absent card step '{st.get('desc', '')}'")
                     step_pos += 1
                     continue
-                # 3. A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once.
-                if a == "click" and misses == 0 and i < len(steps):
+                # 3. A click that isn't there (e.g. a cookie banner that didn't show) can be skipped once,
+                #    but never skip critical referral/settings/confirm clicks.
+                desc_low = f"{st.get('desc', '')} {(st.get('locator') or {}).get('text', '')}".lower()
+                is_critical_click = any(k in desc_low for k in ("setting", "redeem", "invite", "confirm"))
+                if a == "click" and not is_critical_click and misses == 0 and i < len(steps):
                     misses += 1
                     self.history.append(f"(recipe) skipped missing click '{st.get('desc', '')}'")
                     step_pos += 1
@@ -992,7 +1000,7 @@ class SignupJob:
                     continue
                 self.steps.append({k: v for k, v in st.items() if not k.startswith("_")})
             failed_turns = failed_turns + 1 if turn_errors else 0
-            if failed_turns >= 5:
+            if failed_turns >= 8:
                 return await self._finish(False, "Stopped after several consecutive failed actions.")
         return await self._finish(False, f"Stopped: not finished within {self.max_steps} steps.")
 
@@ -1033,7 +1041,7 @@ class SignupJob:
                     return res
                 if replayed_ok:
                     await br.settle(self.page)
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(4.5 if sys.platform.startswith("linux") else 2.5)
                     if await self._page_is_waitlist():
                         await self.progress("⛔ Waitlist detected — stopping immediately.")
                         res = await self._finish(False, "Stopped: waitlist page shown.")
