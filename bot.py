@@ -34,7 +34,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.7"
+VERSION = "3.9"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -700,8 +700,9 @@ async def show_proxy_menu(update, context, edit=False, page: int | None = None):
     rows.append([B("➕ Add Proxies", callback_data="proxy:add"),
                  B("🧪 Test All", callback_data="proxy:testall")])
     rows.append([B("🔁 Auto Switch: " + ("On" if s.get("auto_switch") else "Off"), callback_data="proxy:auto"),
-                 B("🏠 Disable Proxy", callback_data="proxy:off")])
-    rows.append([B("🔎 Check Current IP", callback_data="proxy:ip")])
+                 B("🔒 Block Direct IP: " + ("On" if s.get("require_proxy", False) else "Off"), callback_data="proxy:req")])
+    rows.append([B("🏠 Disable Proxy", callback_data="proxy:off"),
+                 B("🔎 Check Current IP", callback_data="proxy:ip")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
 
@@ -807,6 +808,11 @@ async def pick_working_proxy(pw, progress):
     active = store.active_proxy_string()
     auto = s.get("auto_switch")
     if not proxies or (not active and not auto):
+        if s.get("require_proxy", False):
+            raise RuntimeError(
+                "No proxy is active (Block Direct IP is On). Select a proxy or turn on Auto Switch in 🌐 Proxy / IP — "
+                "blocked direct Wi-Fi/mobile connection to protect your IP."
+            )
         return None, None, None, []
 
     now = time.time()
@@ -2118,6 +2124,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await test_all_proxies(update, context)
     elif data == "proxy:auto":
         store.set("auto_switch", not store.get("auto_switch"))
+        await show_proxy_menu(update, context, edit=True)
+    elif data == "proxy:req":
+        store.set("require_proxy", not store.get("require_proxy"))
         await show_proxy_menu(update, context, edit=True)
     elif data == "proxy:deldead":
         n = store.remove_proxies(store.get("dead_proxies") or [])

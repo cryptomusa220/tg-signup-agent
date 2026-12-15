@@ -80,8 +80,11 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
             "--renderer-process-limit=2",
         ])
     if proxy:
-        # Prevent WebRTC from leaking the local/Wi-Fi IP outside the proxy.
+        # Prevent WebRTC and local DNS leaks outside the proxy.
         args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        proxy_host = urlsplit(proxy.get("server", "")).hostname
+        if proxy_host:
+            args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {proxy_host}")
     kwargs = {
         "headless": headless,
         "args": args,
@@ -115,7 +118,8 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
     page = await ctx.new_page()
     page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
     try:
-        await page.route("**/*", _abort_heavy_assets)
+        # Only intercept heavy font/media URLs instead of every single request (much faster!)
+        await page.route(re.compile(r"\.(woff2?|ttf|otf|eot|mp4|webm|mp3|wav|avi|mov)(\?.*)?$", re.I), lambda r: r.abort())
     except Exception:  # noqa: BLE001
         pass
     return page
@@ -345,16 +349,16 @@ async def open_url(page: Page, url: str):
     Only fails if the site sends nothing at all within 60 seconds.
     """
     try:
-        await page.goto(url, wait_until="commit", timeout=60000)
+        await page.goto(url, wait_until="commit", timeout=40000)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
-            "The site did not respond within 60 seconds. Check the link, your internet connection and the proxy."
+            "The site did not respond within 40 seconds. Check the link, your internet connection and the proxy."
         ) from e
     try:
-        await page.wait_for_load_state("domcontentloaded", timeout=30000)
+        await page.wait_for_load_state("domcontentloaded", timeout=10000)
     except Exception:  # noqa: BLE001 - slow page: carry on with what has loaded
         pass
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(1.0)
 
 
 async def settle(page: Page, quick: bool = False):

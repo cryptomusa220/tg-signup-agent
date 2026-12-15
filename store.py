@@ -42,6 +42,7 @@ DEFAULTS = {
     "auto_saved_details": False,  # auto-fill saved name/dob/id_photo/referral and start right after email
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
+    "require_proxy": False,  # block direct Wi-Fi/mobile IP if no proxy is active
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
     "proxy_cooldowns": {},  # proxy string -> unix timestamp when cooldown ends
     "proxy_fail_counts": {},  # proxy string -> consecutive failed check rounds
