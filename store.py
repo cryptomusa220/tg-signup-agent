@@ -15,6 +15,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 RECIPES_DIR = DATA_DIR / "recipes"
 SHOTS_DIR = DATA_DIR / "screenshots"
 ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+EMAILS_FILE = DATA_DIR / "backup_emails.json"
 ID_PHOTO_FILE = DATA_DIR / "id_photo.jpg"
 ID_PHOTOS_DIR = DATA_DIR / "id_photos"
 
@@ -775,3 +776,180 @@ def next_backup_card(failed_card: dict, cooldown_seconds: int = CARD_COOLDOWN_SE
     if nxt:
         set("last_card", nxt)
     return nxt
+
+# ---------------------------------------------------------------- backup emails pool
+
+_EMAIL_EXTRACT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def extract_emails(text: str) -> list[str]:
+    """Extract unique email addresses from plain text or file content, preserving order."""
+    seen = {}
+    out: list[str] = []
+    for raw in _EMAIL_EXTRACT_RE.findall(str(text or "")):
+        e = raw.strip()
+        low = e.lower()
+        if low not in seen:
+            seen[low] = True
+            out.append(e)
+    return out
+
+
+def load_emails() -> list[dict]:
+    _ensure_dirs()
+    with _lock:
+        if EMAILS_FILE.exists():
+            try:
+                raw = json.loads(EMAILS_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return [x for x in raw if isinstance(x, dict) and x.get("email")]
+            except json.JSONDecodeError:
+                pass
+    return []
+
+
+def save_emails(items: list[dict]) -> None:
+    _ensure_dirs()
+    with _lock:
+        tmp = EMAILS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(EMAILS_FILE)
+
+
+def add_emails(emails: list[str]) -> tuple[int, int]:
+    """Add new unique emails to the backup pool. Returns (added_count, unused_count)."""
+    items = load_emails()
+    existing = {str(x["email"]).strip().lower() for x in items}
+    added = 0
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    for raw in emails:
+        e = str(raw or "").strip()
+        low = e.lower()
+        if not e or low in existing:
+            continue
+        existing.add(low)
+        items.append({"email": e, "status": "unused", "result": "", "added_at": now_str, "used_at": ""})
+        added += 1
+    if added:
+        save_emails(items)
+    unused = sum(1 for x in items if x.get("status") == "unused")
+    return added, unused
+
+
+def remove_emails(emails: list[str]) -> tuple[int, int]:
+    """Remove matching emails from the backup pool. Returns (removed_count, unused_count)."""
+    targets = {str(e or "").strip().lower() for e in emails if str(e or "").strip()}
+    if not targets:
+        items = load_emails()
+        return 0, sum(1 for x in items if x.get("status") == "unused")
+    items = load_emails()
+    kept = [x for x in items if str(x["email"]).strip().lower() not in targets]
+    removed = len(items) - len(kept)
+    if removed:
+        save_emails(kept)
+    unused = sum(1 for x in kept if x.get("status") == "unused")
+    return removed, unused
+
+
+def clear_unused_emails() -> int:
+    """Delete all unused emails from the pool (keeping used history for export)."""
+    items = load_emails()
+    kept = [x for x in items if x.get("status") != "unused"]
+    removed = len(items) - len(kept)
+    if removed:
+        save_emails(kept)
+    return removed
+
+
+def email_stats() -> dict:
+    items = load_emails()
+    unused = sum(1 for x in items if x.get("status") == "unused")
+    completed = sum(1 for x in items if x.get("status") == "used" and x.get("result") == "completed")
+    incomplete = sum(1 for x in items if x.get("status") == "used" and x.get("result") == "incomplete")
+    in_progress = sum(1 for x in items if x.get("status") == "used" and x.get("result") == "in_progress")
+    return {
+        "total": len(items),
+        "unused": unused,
+        "used": len(items) - unused,
+        "completed": completed,
+        "incomplete": incomplete,
+        "in_progress": in_progress,
+    }
+
+
+def upcoming_emails(limit: int = 3, current_email: str | None = None) -> list[tuple[str, str]]:
+    """Return up to `limit` emails showing current/next queue (never dumping the full list)."""
+    items = load_emails()
+    out: list[tuple[str, str]] = []
+    cur_low = (current_email or "").strip().lower()
+    if cur_low:
+        out.append((current_email.strip(), "🔄 Using now"))
+    for x in items:
+        if len(out) >= limit:
+            break
+        if x.get("status") != "unused":
+            continue
+        em = str(x["email"]).strip()
+        if em.lower() == cur_low:
+            continue
+        badge = "▶️ Next" if len(out) == 0 else "⏭ Upcoming"
+        out.append((em, badge))
+    return out
+
+
+def pop_next_email() -> tuple[str | None, int]:
+    """Claim the next unused email (marked used immediately so it is never reused).
+
+    Returns (email_or_None, remaining_unused_count).
+    """
+    items = load_emails()
+    chosen = None
+    for x in items:
+        if x.get("status") == "unused":
+            x["status"] = "used"
+            x["result"] = "in_progress"
+            x["used_at"] = time.strftime("%Y-%m-%d %H:%M")
+            chosen = str(x["email"]).strip()
+            break
+    if chosen is not None:
+        save_emails(items)
+    rem = sum(1 for x in items if x.get("status") == "unused")
+    return chosen, rem
+
+
+def mark_email_result(email: str, completed: bool) -> None:
+    """Update a used pool email's final result to 'completed' or 'incomplete'."""
+    target = str(email or "").strip().lower()
+    if not target:
+        return
+    items = load_emails()
+    changed = False
+    for x in items:
+        if str(x["email"]).strip().lower() == target:
+            x["status"] = "used"
+            x["result"] = "completed" if completed else "incomplete"
+            if not x.get("used_at"):
+                x["used_at"] = time.strftime("%Y-%m-%d %H:%M")
+            changed = True
+            break
+    if changed:
+        save_emails(items)
+
+
+def format_emails_export() -> str:
+    """Format all pool emails for .txt download with | Used | Completed / Incomplete markers."""
+    items = load_emails()
+    lines = []
+    for x in items:
+        em = str(x["email"]).strip()
+        if x.get("status") != "used":
+            lines.append(em)
+        else:
+            res = x.get("result") or ""
+            if res == "completed":
+                lines.append(f"{em} | Used | Completed")
+            elif res == "incomplete":
+                lines.append(f"{em} | Used | Incomplete")
+            else:
+                lines.append(f"{em} | Used | In Progress")
+    return "\n".join(lines) + ("\n" if lines else "")

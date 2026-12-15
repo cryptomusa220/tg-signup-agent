@@ -33,7 +33,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.4"
+VERSION = "3.5"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -120,8 +120,8 @@ def kb_main():
         [B(f"🛡 Verify: {vm_label}", callback_data="verify:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
-        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
-        [B("❓ Help", callback_data="help")],
+        [B("📧 Backup Emails", callback_data="email:menu"), B("📁 Saved Accounts", callback_data="acc:menu")],
+        [B("📊 Status", callback_data="status"), B("❓ Help", callback_data="help")],
     ])
 
 
@@ -274,6 +274,7 @@ def status_text() -> str:
         f"🛡 Verify mode: <b>{'🪪 ID Photo' if s.get('verify_method', 'id_photo') == 'id_photo' else '💳 Virtual Card'}</b>\n"
         f"🪪 ID Photos: {sum(1 for x in store.list_id_photos(s) if store.id_photo_cooldown_remaining(x, s) == 0)}/{len(store.list_id_photos(s))} ready (5d cooldown) | "
         f"💳 Cards: {sum(1 for c in store.list_cards(s) if store.card_cooldown_remaining(c, s) == 0)}/{len(store.list_cards(s))} ready (10d cooldown)\n"
+        f"📧 Backup Emails: {store.email_stats()['unused']} ready / {store.email_stats()['total']} total\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
@@ -1074,6 +1075,127 @@ async def handle_guide_text(update, context, text):
     await reply(update, f"✅ Guide saved for <b>{esc(domain)}</b>.", kind="temp")
 
 
+# ---------------------------------------------------------------- backup emails menu
+
+EMAIL_ADD_PROMPT = (
+    "📧 <b>Add Backup Emails</b>\n"
+    "Send a <b>.txt / .csv file</b> containing emails, OR paste them directly as text (one per line).\n\n"
+    "• Duplicate emails are skipped automatically.\n"
+    "• Used emails are never reused."
+)
+
+EMAIL_REM_PROMPT = (
+    "🗑 <b>Remove Backup Emails</b>\n"
+    "Send a <b>.txt / .csv file</b> or paste the email(s) you want to remove."
+)
+
+
+async def maybe_alert_low_emails(bot, chat_id: int, remaining: int):
+    """Automatically alert the user when 3 unused emails remain (or 0 left)."""
+    kb = M([[B("➕ Add Emails", callback_data="email:add")], [B("📧 Backup Emails", callback_data="email:menu")]])
+    if remaining == 3:
+        await bot.send_message(
+            chat_id,
+            "⚠️ <b>ইমেইল অ্যালার্ট!</b>\n"
+            "আপনার ব্যাকআপ লিস্টে আর মাত্র <b>৩টি</b> ইমেইল বাকি আছে। অনুগ্রহ করে নতুন ইমেইল যুক্ত করুন।",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+    elif remaining == 0:
+        await bot.send_message(
+            chat_id,
+            "🚨 <b>ব্যাকআপ ইমেইল শেষ!</b>\n"
+            "আপনার ব্যাকআপ লিস্টের সব ইমেইল ব্যবহার হয়ে গেছে। নতুন ইমেইল যুক্ত করুন।",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
+
+def _fill_auto_saved_data(su_data: dict, s_now: dict):
+    su_data.update(s_now.get("last_profile") or {})
+    if s_now.get("verify_method", "id_photo") == "card":
+        su_data.update(store.get_available_card(data=s_now) or {})
+    else:
+        avail_id = store.get_available_id_photo(data=s_now)
+        if avail_id:
+            fp = store.id_photo_path(avail_id, data=s_now)
+            if fp:
+                su_data["id_photo"] = fp
+                su_data["id_photo_id"] = avail_id["id"]
+    last_ref = (s_now.get("last_referral") or "").strip()
+    if last_ref:
+        su_data["referral_code"] = last_ref
+    pf.derive(su_data)
+
+
+async def show_emails_menu(update, context, edit=True):
+    st = store.email_stats()
+    job = context.application.bot_data.get("job")
+    cur_email = None
+    if job and not job["task"].done():
+        cur_email = job.get("email")
+    upcoming = store.upcoming_emails(limit=3, current_email=cur_email)
+    lines = [
+        "📧 <b>Backup Emails</b>",
+        f"Ready (unused): <b>{st['unused']}</b> | Used: <b>{st['used']}</b> (✅ {st['completed']} completed, ❌ {st['incomplete']} incomplete)",
+        "",
+    ]
+    if upcoming:
+        lines.append("<b>Queue (showing next 3):</b>")
+        for idx, (em, badge) in enumerate(upcoming, 1):
+            lines.append(f"{idx}. <code>{esc(em)}</code> — {badge}")
+    else:
+        lines.append("<i>No unused emails in queue. Tap <b>Add Emails</b> to upload a file or paste emails.</i>")
+    rows = [
+        [B("➕ Add Emails", callback_data="email:add"), B("🗑 Remove Emails", callback_data="email:rem")],
+    ]
+    if st["total"] > 0:
+        rows.append([B("📄 Download Emails File", callback_data="email:download")])
+    rows.append([B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def send_emails_file(update, context):
+    content = store.format_emails_export()
+    if not content.strip():
+        await reply(update, "📧 No backup emails saved yet.", kind="temp")
+        return
+    bio = io.BytesIO(content.encode("utf-8"))
+    bio.name = "backup_emails.txt"
+    st = store.email_stats()
+    await update.get_bot().send_document(
+        update.effective_chat.id,
+        document=bio,
+        filename="backup_emails.txt",
+        caption=f"📧 Backup Emails ({st['unused']} unused, {st['completed']} completed, {st['incomplete']} incomplete)",
+    )
+
+
+async def _handle_emails_input(update, context, raw_text: str, mode: str):
+    emails = store.extract_emails(raw_text)
+    if not emails:
+        prompt = EMAIL_ADD_PROMPT if mode == "add" else EMAIL_REM_PROMPT
+        await reply(
+            update,
+            "❌ No valid email addresses found.\n\n" + prompt,
+            M([[B("◀️ Back to Backup Emails", callback_data="email:menu")]]),
+            kind="prompt",
+        )
+        return
+    context.user_data["await"] = None
+    if mode == "add":
+        added, unused = store.add_emails(emails)
+        skipped = len(emails) - added
+        msg = f"✅ Added <b>{added}</b> email(s) to backup pool (<b>{unused}</b> ready)."
+        if skipped:
+            msg += f" <i>({skipped} duplicate skipped)</i>"
+    else:
+        removed, unused = store.remove_emails(emails)
+        msg = f"🗑 Removed <b>{removed}</b> email(s) from backup pool (<b>{unused}</b> ready)."
+    await reply(update, msg, kind="temp")
+    await show_emails_menu(update, context, edit=False)
+
+
 # ---------------------------------------------------------------- sign up flow
 
 async def start_signup_flow(update, context, url: str | None = None):
@@ -1090,21 +1212,41 @@ async def start_signup_flow(update, context, url: str | None = None):
     if url:
         store.set("last_url", url)
         context.user_data["su"]["url"] = url
-        context.user_data["await"] = "su_email"
-        await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
+        next_em, rem = store.pop_next_email()
+        if next_em:
+            context.user_data["su"]["email"] = next_em
+            context.user_data["su"]["from_pool"] = True
+            await maybe_alert_low_emails(update.get_bot(), update.effective_chat.id, rem)
+            if s.get("auto_saved_details"):
+                _fill_auto_saved_data(context.user_data["su"]["data"], s)
+                await launch_job(update, context)
+            else:
+                await reply(update, f"📧 Using backup email: <code>{esc(next_em)}</code>", kind="temp")
+                await ask_profile(update, context)
+        else:
+            context.user_data["await"] = "su_email"
+            await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
     elif s.get("auto_saved_details") and (s.get("last_url") or "").strip():
         last_url = s["last_url"].strip()
         context.user_data["su"]["url"] = last_url
-        context.user_data["await"] = "su_email"
-        await reply(
-            update,
-            f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
-            + f"📧 Send the email address to start immediately (saved name, DOB, "
-            + f"{'ID photo' if s.get('verify_method', 'id_photo') == 'id_photo' else 'virtual card'} "
-            + "&amp; referral will be used automatically).",
-            M([[B("🔗 Change Site Link", callback_data="su:change_url")]]),
-            kind="prompt",
-        )
+        next_em, rem = store.pop_next_email()
+        if next_em:
+            context.user_data["su"]["email"] = next_em
+            context.user_data["su"]["from_pool"] = True
+            await maybe_alert_low_emails(update.get_bot(), update.effective_chat.id, rem)
+            _fill_auto_saved_data(context.user_data["su"]["data"], s)
+            await launch_job(update, context)
+        else:
+            context.user_data["await"] = "su_email"
+            await reply(
+                update,
+                f"⚡ <b>Auto Saved Details is On</b>\n🔗 Site: {esc(last_url)}\n\n"
+                + f"📧 No unused backup emails left. Send an email address to start immediately (saved name, DOB, "
+                + f"{'ID photo' if s.get('verify_method', 'id_photo') == 'id_photo' else 'virtual card'} "
+                + "&amp; referral will be used automatically).",
+                M([[B("🔗 Change Site Link", callback_data="su:change_url")], [B("➕ Add Backup Emails", callback_data="email:add")]]),
+                kind="prompt",
+            )
     else:
         context.user_data["await"] = "su_url"
         await reply(update, "🔗 Send the link of the site to sign up on.\n"
@@ -1586,7 +1728,7 @@ async def launch_job(update, context):
         return
     app = context.application
     chat_id = update.effective_chat.id
-    job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id}
+    job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id, "email": su["email"]}
     job["task"] = app.create_task(run_job(app, job, su))
     app.bot_data["job"] = job
 
@@ -1596,7 +1738,10 @@ async def run_job(app: Application, job: dict, su: dict):
     chat_id = job["chat_id"]
     domain = domain_of(su["url"])
     await clear_screen(bot, chat_id)
-    job["msg"] = await bot.send_message(chat_id, f"🚀 Starting sign up on {domain}…", reply_markup=kb_job())
+    job["msg"] = await bot.send_message(
+        chat_id, f"🚀 Starting sign up on {esc(domain)}…\n📧 <code>{esc(su['email'])}</code>",
+        parse_mode=ParseMode.HTML, reply_markup=kb_job()
+    )
 
     async def progress(text: str):
         job["log"] = (job["log"] + [text])[-8:]
@@ -1612,7 +1757,14 @@ async def run_job(app: Application, job: dict, su: dict):
         fut = asyncio.get_running_loop().create_future()
         job["future"], job["secret"] = fut, secret
         note = "\n<i>Your reply will be deleted after it is received.</i>" if secret else ""
-        m = await bot.send_message(chat_id, f"❓ {esc(question)}{note}", parse_mode=ParseMode.HTML,
+        q_low = str(question or "").lower()
+        is_code_ask = any(w in q_low for w in ("code", "otp", "verification", "email", "link"))
+        em_hdr = (
+            f"📧 <b>Email:</b> <code>{esc(su['email'])}</code>\n"
+            f"📩 এই ইমেইলে কোড গেছে — কোডটি দিন:\n\n"
+            if is_code_ask else f"📧 <code>{esc(su['email'])}</code>\n"
+        )
+        m = await bot.send_message(chat_id, f"{em_hdr}❓ {esc(question)}{note}", parse_mode=ParseMode.HTML,
                                    reply_markup=kb_job())
         job.setdefault("ask_ids", []).append(m.message_id)
         try:
@@ -1671,6 +1823,10 @@ async def run_job(app: Application, job: dict, su: dict):
             elif used_num is not None:
                 proxy_note = f"\n⏳ Proxy {used_num} is on {cd_label} cooldown (all proxies currently cooling down)."
             used_proxy_raw = None
+        email_marked = False
+        if su.get("from_pool"):
+            store.mark_email_result(su["email"], completed=bool(result.ok))
+            email_marked = True
         if result.ok:
             d = agent.data
             store.add_account({
@@ -1701,6 +1857,8 @@ async def run_job(app: Application, job: dict, su: dict):
         await bot.send_message(chat_id, f"❌ Error: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
                                reply_markup=kb_main())
     finally:
+        if su.get("from_pool") and not locals().get("email_marked"):
+            store.mark_email_result(su["email"], completed=False)
         # Put the used proxy on 6-hour cooldown even if the sign up failed, errored, or was cancelled.
         if used_proxy_raw:
             store.set_proxy_cooldown(used_proxy_raw, PROXY_COOLDOWN_SECONDS)
@@ -1863,6 +2021,27 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             delete_later(q.message)
         except BadRequest:
             pass
+    elif data == "email:menu":
+        ud["await"] = None
+        await show_emails_menu(update, context, edit=True)
+    elif data == "email:add":
+        ud["await"] = "email_add"
+        await reply(
+            update,
+            EMAIL_ADD_PROMPT,
+            M([[B("◀️ Back to Backup Emails", callback_data="email:menu")]]),
+            kind="prompt",
+        )
+    elif data == "email:rem":
+        ud["await"] = "email_rem"
+        await reply(
+            update,
+            EMAIL_REM_PROMPT,
+            M([[B("◀️ Back to Backup Emails", callback_data="email:menu")]]),
+            kind="prompt",
+        )
+    elif data == "email:download":
+        await send_emails_file(update, context)
     elif data == "acc:menu":
         await show_accounts_menu(update, context)
     elif data == "acc:file":
@@ -2022,6 +2201,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
         await handle_model_text(update, context, text, waiting.split("_")[1])
+    elif waiting == "email_add":
+        await _handle_emails_input(update, context, text, mode="add")
+    elif waiting == "email_rem":
+        await _handle_emails_input(update, context, text, mode="rem")
     elif waiting == "card_add":
         await handle_cards_add_text(update, context, text)
     elif waiting == "proxy":
@@ -2036,8 +2219,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         store.set("last_url", url)
         ud["su"]["url"] = url
-        ud["await"] = "su_email"
-        await reply(update, "📧 Send the email address to sign up with.", kind="prompt")
+        next_em, rem = store.pop_next_email()
+        if next_em:
+            ud["su"]["email"] = next_em
+            ud["su"]["from_pool"] = True
+            await maybe_alert_low_emails(update.get_bot(), update.effective_chat.id, rem)
+            s_now = store.load()
+            if s_now.get("auto_saved_details"):
+                _fill_auto_saved_data(ud["su"]["data"], s_now)
+                await launch_job(update, context)
+            else:
+                await reply(update, f"📧 Using backup email: <code>{esc(next_em)}</code>", kind="temp")
+                await ask_profile(update, context)
+        else:
+            ud["await"] = "su_email"
+            await reply(update, "📧 Send the email address to sign up with.", kind="prompt")
     elif waiting == "su_email":
         email = text.strip()
         if not EMAIL_RE.match(email):
@@ -2163,6 +2359,32 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, "Use 🪪 ID Photo from the menu to save your ID photo, or attach a screenshot during sign up.", kb_main())
 
 
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return await deny(update)
+    doc = update.message.document
+    if not doc:
+        return
+    ud = context.user_data
+    waiting = ud.get("await")
+    if waiting not in ("email_add", "email_rem"):
+        await reply(
+            update,
+            "📄 To add or remove emails from a file, open <b>📧 Backup Emails</b> first and tap Add or Remove.",
+            M([[B("📧 Backup Emails", callback_data="email:menu")], [B("◀️ Main Menu", callback_data="menu")]]),
+        )
+        return
+    if PROMPT_MSGS.get(update.effective_chat.id):
+        await delete_now(update.get_bot(), update.effective_chat.id, [PROMPT_MSGS.pop(update.effective_chat.id)])
+    f = await doc.get_file()
+    raw_bytes = bytes(await f.download_as_bytearray())
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_text = raw_bytes.decode("latin-1", errors="ignore")
+    await _handle_emails_input(update, context, raw_text, mode="add" if waiting == "email_add" else "rem")
+
+
 # ---------------------------------------------------------------- startup
 
 async def on_startup(app: Application):
@@ -2230,6 +2452,7 @@ def main():
     app.add_handler(CommandHandler("accounts", cmd_accounts))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
