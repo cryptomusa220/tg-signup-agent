@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import socket
+import subprocess
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -35,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.2"
+VERSION = "4.3"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -124,6 +125,7 @@ def kb_main():
         [B("📬 Auto Gmail OTP", callback_data="gmailotp:menu"), B("📧 Backup Emails", callback_data="email:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
         [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
+        [B("🔄 Restart Bot", callback_data="sys:restart"), B("🧨 Factory Reset", callback_data="sys:reset")],
         [B("❓ Help", callback_data="help")],
     ])
 
@@ -2026,6 +2028,45 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, status_text(), kb_back(), edit=True)
     elif data == "help":
         await reply(update, HELP, kb_back(), edit=True)
+    elif data == "sys:restart":
+        await reply(
+            update,
+            "🔄 <b>Restart Bot</b>\n\n"
+            "This will stop any running sign up, close any open browser, and restart the bot fresh.\n"
+            "Your saved Gemini API key, cards, ID photos, emails, proxies, and recipes will be kept.",
+            M([
+                [B("✅ Yes, Restart Now", callback_data="sys:restart_go")],
+                [B("◀️ Cancel", callback_data="menu")],
+            ]),
+            edit=True,
+        )
+    elif data == "sys:restart_go":
+        await reply(update, "🔄 <b>Restarting bot…</b>\nI'll be back online in a few seconds.", edit=True)
+        asyncio.create_task(_restart_process(context.application, factory_reset=False))
+    elif data == "sys:reset":
+        await reply(
+            update,
+            "🧨 <b>Factory Reset (Wipe Everything)</b>\n\n"
+            "This will permanently delete <b>EVERYTHING</b>:\n"
+            "• Gemini API key &amp; models\n"
+            "• Saved cards &amp; ID photos\n"
+            "• Backup emails &amp; Gmail OTP\n"
+            "• Proxies, site guides, recipes, screenshots &amp; saved accounts\n\n"
+            "The bot will then restart completely fresh like a new device.\n"
+            "<i>(Your .env bot token stays intact so Telegram stays connected.)</i>",
+            M([
+                [B("🧨 Yes, Wipe Everything & Restart", callback_data="sys:reset_go")],
+                [B("◀️ Cancel", callback_data="menu")],
+            ]),
+            edit=True,
+        )
+    elif data == "sys:reset_go":
+        await reply(
+            update,
+            "🧨 <b>Factory Reset complete!</b>\nAll saved data wiped. Restarting a brand-new bot…",
+            edit=True,
+        )
+        asyncio.create_task(_restart_process(context.application, factory_reset=True))
 
     elif data == "key:menu":
         await show_key_menu(update, context)
@@ -2584,15 +2625,69 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 _instance_lock = None
 
 
+def _release_instance_lock():
+    global _instance_lock
+    if _instance_lock is not None:
+        try:
+            _instance_lock.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _instance_lock = None
+
+
+async def _restart_process(app: Application, *, factory_reset: bool = False):
+    """Cleanly stop any active job/browser, optionally wipe all data/, and relaunch the bot."""
+    await asyncio.sleep(0.4)
+    job = app.bot_data.get("job")
+    if job and job.get("task") and not job["task"].done():
+        job["task"].cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(job["task"]), timeout=4.0)
+        except Exception:  # noqa: BLE001
+            pass
+    app.bot_data["job"] = None
+    app.bot_data.pop("models_cache", None)
+    if factory_reset:
+        try:
+            store.factory_reset()
+        except Exception:  # noqa: BLE001
+            log.exception("factory_reset failed")
+    pw = app.bot_data.get("pw")
+    if pw:
+        try:
+            await pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        app.bot_data["pw"] = None
+    _release_instance_lock()
+    await asyncio.sleep(0.3)
+    cmd = [sys.executable] + sys.argv
+    if os.name == "nt":
+        subprocess.Popen(cmd, cwd=str(store.BASE_DIR))
+        os._exit(0)
+    else:
+        os.execv(sys.executable, cmd)
+
+
 def single_instance() -> bool:
     """Two copies polling the same bot token fight each other; allow only one."""
     global _instance_lock
-    _instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        _instance_lock.bind(("127.0.0.1", 47653))
-        return True
-    except OSError:
-        return False
+    for attempt in range(8):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 47653))
+            _instance_lock = sock
+            return True
+        except OSError:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if attempt < 7:
+                time.sleep(0.5)
+    return False
 
 
 def main():

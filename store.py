@@ -5,6 +5,7 @@ the Gemini API key, the chosen models, the proxy list and the saved recipes.
 """
 import json
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -958,3 +959,15 @@ def format_emails_export() -> str:
             else:
                 lines.append(f"{em} | Used | In Progress")
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def factory_reset() -> None:
+    """Wipe everything inside data/ (settings, API key, cards, ID photos, emails, proxies, recipes, accounts, screenshots)
+    and recreate clean empty directories with default settings."""
+    with _lock:
+        if DATA_DIR.exists():
+            shutil.rmtree(DATA_DIR, ignore_errors=True)
+        _ensure_dirs()
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(DEFAULTS), indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_FILE)
