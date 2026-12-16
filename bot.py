@@ -29,6 +29,7 @@ import browser as br
 import gemini
 import store
 import imap_otp
+import personal_browser as pb
 import userdata as pf
 from agent import SignupJob, domain_of
 
@@ -36,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.4"
+VERSION = "5.5"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -142,7 +143,7 @@ def kb_main(uid: int | None = None):
          B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🧰 Account & Data", callback_data="menu:account"), B("⚙️ AI & System", callback_data="menu:system")],
         [B("🔄 Restart Bot", callback_data="sys:restart"), B("🧨 Factory Reset", callback_data="sys:reset")],
-        [B(admin_label, callback_data="admin:menu")],
+        [B("🖥️ My Browser", callback_data="pb:menu"), B(admin_label, callback_data="admin:menu")],
     ])
 
 
@@ -2692,6 +2693,385 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
 
 # ---------------------------------------------------------------- button router
 
+# ---------------------------------------------------------------- personal browser (isolated)
+
+def kb_pb_job():
+    return M([[B("⛔ Stop Task", callback_data="pb:stop")]])
+
+
+async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
+    ps = pb.pb_load()
+    eff_key, eff_main, eff_back = pb.effective_ai_config()
+    own_key = bool((ps.get("gemini_api_key") or "").strip())
+    key_txt = "✅ Own Key" if own_key else ("🔁 Using Main Key" if eff_key else "❌ Not Set")
+    main_txt = gemini.short_name(eff_main) if eff_main else "Not set"
+    back_txt = gemini.short_name(eff_back) if eff_back else "None"
+    act_rec = pb.pb_get_active_recipe()
+    act_txt = f"<code>{esc(act_rec['name'])}</code>" if act_rec else "<i>None</i>"
+    prof_ok = pb.PB_PROFILE_DIR.exists() and any(pb.PB_PROFILE_DIR.iterdir())
+    recs_cnt = len(pb.pb_list_recipes())
+
+    lines = [
+        "🖥️ <b>My Browser (Persistent Personal Browser)</b>",
+        "<i>Stays logged into multiple Gmail accounts &amp; runs custom commands/recipes with zero auto-cancel.</i>",
+        "",
+        f"💾 Profile: <b>{'Saved' if prof_ok else 'Fresh / Empty'}</b>",
+        f"🔑 API Key: <b>{key_txt}</b>",
+        f"🤖 Models: <b>{esc(main_txt)}</b>" + (f" | 🛟 {esc(back_txt)}" if eff_back else ""),
+        f"📚 Recipes: <b>{recs_cnt}</b> | ⭐ Active: {act_txt}",
+    ]
+    rows = [
+        [B("➕ Add Gmail Account", callback_data="pb:add_gmail")],
+        [B("💬 Run Command / Recipe", callback_data="pb:run"), B("📸 Screenshot", callback_data="pb:shot")],
+        [B("📚 My Browser Recipes", callback_data="pb:rec:menu")],
+        [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
+        [B("🗑 Reset Profile", callback_data="pb:reset_ask"), B("◀️ Main Menu", callback_data="menu")],
+    ]
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def show_pb_key_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
+    own_key = (pb.pb_get("gemini_api_key") or "").strip()
+    masked = (own_key[:6] + "…" + own_key[-4:]) if len(own_key) > 12 else ("Set" if own_key else "Not set (using Main Bot key)")
+    text = (
+        "🔑 <b>My Browser — Gemini API Key</b>\n\n"
+        f"Current: <code>{esc(masked)}</code>\n\n"
+        "<i>You can set a dedicated Gemini API key just for My Browser, or leave it empty to use the main bot key.</i>"
+    )
+    rows = [[B("✏️ Set Browser API Key", callback_data="pb:key:set")]]
+    if own_key:
+        rows.append([B("🗑 Clear (Use Main Key)", callback_data="pb:key:del")])
+    rows.append([B("◀️ Back to My Browser", callback_data="pb:menu")])
+    await reply(update, text, M(rows), edit=edit)
+
+
+async def show_pb_model_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
+    ps = pb.pb_load()
+    eff_key, eff_main, eff_back = pb.effective_ai_config()
+    text = (
+        "🤖 <b>My Browser — Models</b>\n\n"
+        f"Main model: <code>{esc(gemini.short_name(eff_main) if eff_main else 'Not set')}</code>"
+        + (" <i>(dedicated)</i>" if ps.get("main_model") else " <i>(main bot)</i>" if eff_main else "") + "\n"
+        f"Backup model: <code>{esc(gemini.short_name(eff_back) if eff_back else 'None')}</code>"
+        + (" <i>(dedicated)</i>" if ps.get("backup_model") else " <i>(main bot)</i>" if eff_back else "")
+    )
+    rows = [
+        [B("📋 List Available Models", callback_data="pb:model:list")],
+        [B("⭐ Set Main Model", callback_data="pb:model:set_main"),
+         B("🛟 Set Backup Model", callback_data="pb:model:set_backup")],
+    ]
+    if ps.get("backup_model"):
+        rows.append([B("🗑 Clear Backup Model", callback_data="pb:model:clear_backup")])
+    rows.append([B("◀️ Back to My Browser", callback_data="pb:menu")])
+    await reply(update, text, M(rows), edit=edit)
+
+
+async def show_pb_model_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    key, _, _ = pb.effective_ai_config()
+    if not key:
+        await reply(update, "⚠️ Please set a Gemini API key first.", M([[B("🔑 Browser API Key", callback_data="pb:key:menu")]]))
+        return
+    await reply(update, "⏳ Fetching Gemini models…", kind="temp")
+    try:
+        models = await gemini.list_models(key)
+    except Exception as e:  # noqa: BLE001
+        await reply(update, f"❌ Could not fetch models: {esc(str(e)[:220])}", M([[B("◀️ Back", callback_data="pb:model:menu")]]))
+        return
+    lines = ["📋 <b>Available Models (tap name to copy):</b>", ""]
+    for m in models[:40]:
+        ok, desc = gemini.describe_model(m)
+        if not ok:
+            continue
+        sn = gemini.short_name(m.get("name", ""))
+        lines.append(f"• <code>{esc(sn)}</code> — {esc(desc)}")
+    await reply(update, "\n".join(lines[:45]), M([
+        [B("⭐ Set Main Model", callback_data="pb:model:set_main"), B("🛟 Set Backup", callback_data="pb:model:set_backup")],
+        [B("◀️ Back", callback_data="pb:model:menu")],
+    ]), edit=False)
+
+
+async def show_pb_recipe_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
+    recs = pb.pb_list_recipes()
+    act_name = (pb.pb_get("active_recipe") or "").strip().lower()
+    lines = [
+        "📚 <b>My Browser Recipes</b>",
+        "Teach your personal browser custom tasks (Gmail, forms, etc.) in English, Bengali, or Banglish + marked screenshots.",
+        "",
+        f"⭐ Active Recipe: <code>{esc(act_name)}</code>" if act_name else "⭐ Active Recipe: <i>None</i>",
+        "",
+    ]
+    rows = []
+    if recs:
+        for i, (name, summary) in enumerate(recs):
+            is_act = name.lower() == act_name
+            star = "⭐ " if is_act else ""
+            lines.append(f"{i + 1}. {star}<b>{esc(name)}</b> ({esc(summary)})")
+            rows.append([
+                B(f"{'✅ ' if is_act else '⭐ '}{i + 1}. {name[:18]}", callback_data=f"pb:rec:view:{i}"),
+                B("👁️", callback_data=f"pb:rec:export:{i}"),
+                B("🗑", callback_data=f"pb:rec:del:{i}"),
+            ])
+    else:
+        lines.append("<i>No personal browser recipes yet. Tap ➕ Add Recipe to create one.</i>")
+    rows.append([B("➕ Add Recipe", callback_data="pb:rec:add")])
+    if act_name:
+        rows.append([B("🚫 Clear Active Recipe", callback_data="pb:rec:clear_active")])
+    rows.append([B("◀️ Back to My Browser", callback_data="pb:menu")])
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def show_pb_recipe_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: int, edit: bool = True):
+    recs = pb.pb_list_recipes()
+    if idx < 0 or idx >= len(recs):
+        return await show_pb_recipe_menu(update, context, edit=edit)
+    name, summary = recs[idx]
+    rec = pb.pb_load_recipe(name) or {}
+    is_act = name.lower() == (pb.pb_get("active_recipe") or "").strip().lower()
+    lines = [
+        f"📚 <b>Recipe: {esc(name)}</b>" + (" ⭐ <i>(Active)</i>" if is_act else ""),
+        f"🔗 Site: {esc(rec.get('start_url') or 'Current page')}",
+        f"📊 Saved: {esc(summary)}",
+    ]
+    if rec.get("ai_plan"):
+        lines += ["", "<b>🤖 AI Plan:</b>", esc(rec["ai_plan"][:900])]
+    elif rec.get("instructions"):
+        lines += ["", "<b>📝 Instructions:</b>", esc(rec["instructions"][:900])]
+    n_imgs = len(rec.get("guide_images") or [])
+    if n_imgs:
+        lines.append(f"\n📸 Marked screenshots: <b>{n_imgs}</b>")
+    rows = [
+        [B("🚀 Run This Recipe Now", callback_data=f"pb:rec:run:{idx}")],
+        [B("🚫 Unselect Active" if is_act else "⭐ Set as Active", callback_data=f"pb:rec:activate:{idx}")],
+        [B("👁️ View / Copy Full Recipe", callback_data=f"pb:rec:export:{idx}")],
+        [B("🗑 Delete Recipe", callback_data=f"pb:rec:del:{idx}")],
+        [B("◀️ Back to Recipes", callback_data="pb:rec:menu")],
+    ]
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def analyze_pb_recipe_with_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ud = context.user_data
+    draft = ud.get("pb_rec_draft")
+    if not draft or not draft.get("name"):
+        await show_pb_recipe_menu(update, context, edit=False)
+        return
+    api_key, model, _ = pb.effective_ai_config()
+    name = draft["name"]
+    url = draft.get("url", "")
+    inst = draft.get("instructions", "")
+    photos: list[bytes] = draft.get("photos") or []
+
+    if not api_key or not model:
+        pb.pb_save_recipe(name, url, inst, guide_images_bytes=photos)
+        pb.pb_set("active_recipe", name)
+        ud.pop("pb_rec_draft", None)
+        ud["await"] = None
+        await reply(update, f"✅ Recipe <b>{esc(name)}</b> saved &amp; set Active.", kind="temp")
+        await show_pb_recipe_menu(update, context, edit=False)
+        return
+
+    await reply(update, "🤖 Analyzing your personal browser recipe with Gemini…", kind="temp")
+    sys_prompt = (
+        "You are an expert personal browser automation planner. The user is teaching their persistent Chrome browser "
+        "(already logged into their Gmail accounts) how to perform a task. Instructions may be in Bengali, Banglish, "
+        "or English, with optional marked screenshots. Convert into clear numbered English steps. "
+        'Return ONLY JSON: {"summary": "Step 1: ...\\nStep 2: ...", "questions": ["at most 2 short questions if unclear, else []"]}.'
+    )
+    parts = [gemini.text_part(f"Recipe name: {name}\nStart URL: {url or '(current page)'}\n\nInstructions:\n{inst}")]
+    for i, pb_img in enumerate(photos[:4], 1):
+        parts += [gemini.text_part(f"Marked screenshot #{i}:"), gemini.image_part(pb_img)]
+
+    ai_plan = ""
+    questions: list[str] = []
+    try:
+        res = await gemini.generate_json(api_key, model, sys_prompt, parts)
+        ai_plan = str(res.get("summary") or "").strip()
+        raw_q = res.get("questions") or []
+        if isinstance(raw_q, list):
+            questions = [str(q).strip() for q in raw_q if str(q).strip()][:2]
+    except Exception:  # noqa: BLE001
+        ai_plan = ""
+        questions = []
+
+    draft["ai_plan"] = ai_plan
+    lines = [f"🤖 <b>Recipe Review — {esc(name)}</b>"]
+    if ai_plan:
+        lines += ["", "<b>Understood Steps:</b>", esc(ai_plan[:1200])]
+    if photos:
+        lines.append(f"\n📸 Marked screenshots ready: <b>{len(photos)}</b>")
+    if questions:
+        lines += ["", "<b>❓ Gemini has a question:</b>"]
+        for qi, q in enumerate(questions, 1):
+            lines.append(f"{qi}. {esc(q)}")
+        lines.append("\n<i>Reply with your answer, or tap Save Now.</i>")
+    else:
+        lines.append("\n✅ Everything looks clear! Tap Save &amp; Set Active below.")
+    ud["await"] = "pb_rec_clarify"
+    await reply(
+        update,
+        "\n".join(lines),
+        M([
+            [B("✅ Save & Set Active", callback_data="pb:rec:save_now")],
+            [B("❌ Cancel", callback_data="pb:rec:cancel")],
+        ]),
+        kind="prompt",
+    )
+
+
+async def launch_pb_job(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    goal: str,
+    start_url: str = "",
+    recipe: dict | None = None,
+):
+    app = context.application
+    cur = app.bot_data.get("pb_job")
+    if cur and cur.get("task") and not cur["task"].done():
+        await reply(update, "⏳ A My Browser task is already running. Tap ⛔ Stop Task first.", kb_pb_job(), kind="temp")
+        return
+    api_key, main_m, _ = pb.effective_ai_config()
+    if not api_key or not main_m:
+        await reply(
+            update,
+            "⚠️ Please set a Gemini API key and Main Model in 🖥️ My Browser (or Main Bot) first.",
+            M([[B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")]]),
+        )
+        return
+
+    chat_id = update.effective_chat.id
+    pb_job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id, "ask_ids": []}
+    pb_job["task"] = app.create_task(run_pb_job(app, pb_job, goal=goal, start_url=start_url, recipe=recipe))
+    app.bot_data["pb_job"] = pb_job
+
+
+async def run_pb_job(
+    app: Application,
+    pb_job: dict,
+    *,
+    goal: str,
+    start_url: str = "",
+    recipe: dict | None = None,
+):
+    bot = app.bot
+    chat_id = pb_job["chat_id"]
+    title = (recipe.get("name") if recipe else None) or goal[:45]
+    await clear_screen(bot, chat_id)
+    pb_job["msg"] = await bot.send_message(
+        chat_id,
+        f"🖥️ <b>My Browser</b> — {esc(title)}\nStarting persistent browser…",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_pb_job(),
+    )
+
+    async def progress(text: str):
+        pb_job["log"] = (pb_job["log"] + [text])[-8:]
+        body = f"🖥️ <b>My Browser</b> — {esc(title)}\n\n" + "\n".join(esc(x) for x in pb_job["log"])
+        try:
+            await pb_job["msg"].edit_text(body, parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
+        except BadRequest:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def ask_boss(question: str, secret: bool, shot: bytes | None) -> str:
+        fut = asyncio.get_running_loop().create_future()
+        pb_job["future"] = fut
+        pb_job["secret"] = secret
+        note = "\n<i>(Your reply will be deleted immediately after receiving.)</i>" if secret else ""
+        caption = f"❓ <b>Boss, input needed:</b>\n{esc(question[:800])}{note}"
+        if shot:
+            m = await bot.send_photo(chat_id, shot, caption=caption[:1000], parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
+        else:
+            m = await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
+        pb_job["ask_ids"].append(m.message_id)
+        try:
+            # Never auto-cancel: wait until Boss replies or explicitly taps Stop Task
+            kind, val = await fut
+            return val
+        finally:
+            pb_job["future"] = None
+            pb_job["secret"] = False
+
+    async def confirm_done(summary: str, shot: bytes | None) -> tuple[str, str]:
+        fut = asyncio.get_running_loop().create_future()
+        pb_job["future"] = fut
+        pb_job["secret"] = False
+        caption = (
+            f"✅ <b>Boss, looks like the task is complete!</b>\n\n"
+            f"💬 {esc(summary[:500])}\n\n"
+            "Is everything finished, or should I do anything else?\n"
+            "<i>Tap a button below to finish, OR just type your next instruction to continue.</i>"
+        )
+        kb = M([
+            [B("✅ Done & Save Recipe", callback_data="pb:done_save")],
+            [B("✅ Done (No Save)", callback_data="pb:done_nosave")],
+            [B("⛔ Stop Task", callback_data="pb:stop")],
+        ])
+        if shot:
+            m = await bot.send_photo(chat_id, shot, caption=caption[:1000], parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            m = await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+        pb_job["ask_ids"].append(m.message_id)
+        try:
+            kind, val = await fut
+            if kind in ("done_save", "done_nosave"):
+                return kind, ""
+            return "continue", val
+        finally:
+            pb_job["future"] = None
+
+    try:
+        runner = pb.PersonalBrowserJob(
+            app.bot_data["pw"],
+            ask_boss,
+            confirm_done,
+            progress,
+            goal=goal,
+            start_url=start_url,
+            recipe=recipe,
+            headless=HEADLESS,
+        )
+        should_save, summary, recorded = await runner.run()
+        saved_note = ""
+        if should_save and recorded:
+            rname = (recipe.get("name") if recipe else None) or title
+            pb.pb_save_recipe(
+                rname,
+                start_url or (recipe.get("start_url") if recipe else "") or "",
+                (recipe.get("instructions") if recipe else "") or goal,
+                ai_plan=(recipe.get("ai_plan") if recipe else "") or "",
+                recorded_steps=recorded,
+            )
+            saved_note = f"\n📚 Saved learned steps to recipe <b>{esc(rname)}</b>."
+        await bot.send_message(
+            chat_id,
+            f"✅ <b>My Browser Task Finished</b>\n💬 {esc(summary[:400])}{saved_note}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=M([[B("🖥️ My Browser", callback_data="pb:menu")], [B("◀️ Main Menu", callback_data="menu")]]),
+        )
+    except asyncio.CancelledError:
+        await bot.send_message(
+            chat_id,
+            "⛔ My Browser task stopped (your persistent browser login session stays saved).",
+            reply_markup=M([[B("🖥️ My Browser", callback_data="pb:menu")], [B("◀️ Main Menu", callback_data="menu")]]),
+        )
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.exception("pb_job error")
+        await bot.send_message(
+            chat_id,
+            f"⚠️ My Browser error: {esc(str(e)[:300])}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=M([[B("🖥️ My Browser", callback_data="pb:menu")], [B("◀️ Main Menu", callback_data="menu")]]),
+        )
+    finally:
+        await delete_now(bot, chat_id, pb_job.pop("ask_ids", []))
+        if pb_job.get("msg"):
+            delete_later(pb_job["msg"], AUTO_DELETE or None)
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
@@ -2702,7 +3082,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Guard admin-only sections from approved non-admin users
     if (
-        data.startswith(("admin:", "sys:", "key:", "model:", "proxy:", "guide:"))
+        data.startswith(("admin:", "sys:", "key:", "model:", "proxy:", "guide:", "pb:"))
         or data in ("menu:account", "menu:system", "status", "help")
     ) and not is_admin(update):
         await reply(update, "⛔ Admin access only.", kind="temp")
@@ -2774,6 +3154,195 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target_uid = int(data.rsplit(":", 1)[-1])
         store.remove_blocked_user(target_uid)
         await show_admin_menu(update, context, edit=True)
+
+    elif data == "pb:menu":
+        ud["await"] = None
+        await show_pb_menu(update, context, edit=True)
+    elif data == "pb:add_gmail":
+        ud["await"] = None
+        await launch_pb_job(
+            update, context,
+            goal=(
+                "Log in to a new Gmail account inside this persistent browser via Google's AddSession page. "
+                "Ask Boss for the Gmail address, then password (secret=true), then any 2-Step Verification code "
+                "or phone confirmation prompt until the Gmail inbox/account is logged in."
+            ),
+            start_url="https://accounts.google.com/AddSession?continue=https://mail.google.com/mail/",
+        )
+    elif data == "pb:run":
+        act = pb.pb_get_active_recipe()
+        ud["await"] = "pb_cmd"
+        rows = []
+        extra = ""
+        if act:
+            rows.append([B(f"🚀 Run Active: {act['name'][:22]}", callback_data="pb:run_active")])
+            extra = f"\n⭐ Active Recipe: <b>{esc(act['name'])}</b>"
+        rows.append([B("◀️ Back to My Browser", callback_data="pb:menu")])
+        await reply(
+            update,
+            "💬 <b>Run Command in My Browser</b>" + extra + "\n\n"
+            "Type any instruction (English, Bengali, or Banglish) — or include a website URL.\n"
+            "<i>Example: Open Gmail and check the latest verification code.</i>",
+            M(rows),
+            kind="prompt",
+        )
+    elif data == "pb:run_active":
+        act = pb.pb_get_active_recipe()
+        ud["await"] = None
+        if not act:
+            await show_pb_menu(update, context, edit=True)
+        else:
+            await launch_pb_job(
+                update, context,
+                goal=act.get("ai_plan") or act.get("instructions") or f"Execute recipe {act['name']}",
+                start_url=act.get("start_url") or "",
+                recipe=act,
+            )
+    elif data == "pb:shot":
+        await reply(update, "📸 Capturing My Browser screenshot…", kind="temp")
+        shot, cur_url = await pb.take_screenshot(context.application.bot_data["pw"], headless=HEADLESS)
+        if shot:
+            await update.effective_chat.send_photo(
+                shot,
+                caption=f"🖥️ <b>My Browser</b>\n🔗 {esc(cur_url[:200])}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=M([[B("🖥️ My Browser", callback_data="pb:menu")]]),
+            )
+        else:
+            await reply(update, "⚠️ Could not capture screenshot.", M([[B("🖥️ My Browser", callback_data="pb:menu")]]))
+    elif data == "pb:done_save":
+        pj = context.application.bot_data.get("pb_job")
+        if pj and pj.get("future") and not pj["future"].done():
+            pj["future"].set_result(("done_save", ""))
+    elif data == "pb:done_nosave":
+        pj = context.application.bot_data.get("pb_job")
+        if pj and pj.get("future") and not pj["future"].done():
+            pj["future"].set_result(("done_nosave", ""))
+    elif data == "pb:stop":
+        pj = context.application.bot_data.get("pb_job")
+        if pj and pj.get("task") and not pj["task"].done():
+            pj["task"].cancel()
+        else:
+            await show_pb_menu(update, context, edit=True)
+    elif data == "pb:key:menu":
+        await show_pb_key_menu(update, context, edit=True)
+    elif data == "pb:key:set":
+        ud["await"] = "pb_key"
+        await reply(update, "🔑 Paste and send the dedicated Gemini API key for <b>My Browser</b>.\n<i>Your message will be deleted immediately.</i>",
+                    M([[B("◀️ Cancel", callback_data="pb:key:menu")]]), kind="prompt")
+    elif data == "pb:key:del":
+        pb.pb_set("gemini_api_key", "")
+        await show_pb_key_menu(update, context, edit=True)
+    elif data == "pb:model:menu":
+        await show_pb_model_menu(update, context, edit=True)
+    elif data == "pb:model:list":
+        await show_pb_model_list(update, context)
+    elif data in ("pb:model:set_main", "pb:model:set_backup"):
+        slot = "main" if data.endswith("main") else "backup"
+        ud["await"] = f"pb_model_{slot}"
+        await reply(update, f"✏️ Send the Gemini model name for My Browser <b>{slot}</b> model (e.g. <code>gemini-2.5-flash</code>).",
+                    M([[B("◀️ Cancel", callback_data="pb:model:menu")]]), kind="prompt")
+    elif data == "pb:model:clear_backup":
+        pb.pb_set("backup_model", "")
+        await show_pb_model_menu(update, context, edit=True)
+    elif data == "pb:rec:menu":
+        ud.pop("pb_rec_draft", None)
+        ud["await"] = None
+        await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:rec:add":
+        ud["pb_rec_draft"] = {"name": "", "url": "", "instructions": "", "ai_plan": "", "photos": []}
+        ud["await"] = "pb_rec_name"
+        await reply(
+            update,
+            "➕ <b>Add My Browser Recipe</b>\n\n✏️ First, send a short name for this recipe (e.g. <code>Gmail Check</code> or <code>Facebook Post</code>).",
+            M([[B("❌ Cancel", callback_data="pb:rec:cancel")]]),
+            kind="prompt",
+        )
+    elif data == "pb:rec:clear_active":
+        pb.pb_set("active_recipe", "")
+        await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:rec:analyze":
+        ud["await"] = None
+        await analyze_pb_recipe_with_ai(update, context)
+    elif data == "pb:rec:save_now":
+        draft = ud.pop("pb_rec_draft", None)
+        ud["await"] = None
+        if draft and draft.get("name"):
+            pb.pb_save_recipe(
+                draft["name"],
+                draft.get("url", ""),
+                draft.get("instructions", ""),
+                ai_plan=draft.get("ai_plan", ""),
+                guide_images_bytes=draft.get("photos") or [],
+            )
+            pb.pb_set("active_recipe", draft["name"])
+            await reply(update, f"✅ Recipe <b>{esc(draft['name'])}</b> saved &amp; set Active!", kind="temp")
+        await show_pb_recipe_menu(update, context, edit=False)
+    elif data == "pb:rec:cancel":
+        ud.pop("pb_rec_draft", None)
+        ud["await"] = None
+        await show_pb_recipe_menu(update, context, edit=True)
+    elif data.startswith("pb:rec:view:"):
+        await show_pb_recipe_detail(update, context, int(data.split(":")[3]), edit=True)
+    elif data.startswith("pb:rec:run:"):
+        recs = pb.pb_list_recipes()
+        i = int(data.split(":")[3])
+        if 0 <= i < len(recs):
+            rec = pb.pb_load_recipe(recs[i][0])
+            if rec:
+                await launch_pb_job(
+                    update, context,
+                    goal=rec.get("ai_plan") or rec.get("instructions") or f"Execute recipe {rec['name']}",
+                    start_url=rec.get("start_url") or "",
+                    recipe=rec,
+                )
+    elif data.startswith("pb:rec:activate:"):
+        recs = pb.pb_list_recipes()
+        i = int(data.split(":")[3])
+        if 0 <= i < len(recs):
+            nm = recs[i][0]
+            if (pb.pb_get("active_recipe") or "").strip().lower() == nm.lower():
+                pb.pb_set("active_recipe", "")
+            else:
+                pb.pb_set("active_recipe", nm)
+        await show_pb_recipe_menu(update, context, edit=True)
+    elif data.startswith("pb:rec:export:"):
+        recs = pb.pb_list_recipes()
+        i = int(data.split(":")[3])
+        if 0 <= i < len(recs):
+            nm = recs[i][0]
+            txt = pb.pb_format_recipe_export(nm)
+            if txt and len(txt) <= 3600:
+                await update.effective_chat.send_message(
+                    f"👁️ <b>My Browser Recipe — {esc(nm)}</b>\n\n<pre>{esc(txt)}</pre>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif txt:
+                bio = io.BytesIO(txt.encode("utf-8"))
+                bio.name = f"pb_recipe_{nm}.txt"
+                await update.effective_chat.send_document(document=bio, caption=f"👁️ Full recipe: {nm}")
+    elif data.startswith("pb:rec:del:"):
+        recs = pb.pb_list_recipes()
+        i = int(data.split(":")[3])
+        if 0 <= i < len(recs):
+            pb.pb_delete_recipe(recs[i][0])
+        await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:reset_ask":
+        await reply(
+            update,
+            "🗑 <b>Reset My Browser Profile?</b>\n\n"
+            "This will log out all Gmail accounts and clear cookies/cache from <code>data/personal_browser/profile</code>.\n"
+            "<i>(Your saved recipes, API key, and main signup bot are NOT touched.)</i>",
+            M([
+                [B("🗑 Yes, Reset Browser Profile", callback_data="pb:reset_go")],
+                [B("◀️ Cancel", callback_data="pb:menu")],
+            ]),
+            edit=True,
+        )
+    elif data == "pb:reset_go":
+        await pb.reset_profile()
+        await reply(update, "✅ My Browser profile cleared.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
     elif data == "auto_details:toggle":
         store.set("auto_saved_details", not store.get("auto_saved_details"))
         await reply(update, await render_main_text(context.application, _uid_of(update)), kb_main(_uid_of(update)), edit=True)
@@ -3271,6 +3840,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
 
     # 1) a running job is waiting for an answer (code, password...)
+    pb_job = context.application.bot_data.get("pb_job")
+    if pb_job and pb_job.get("future") and not pb_job["future"].done() and is_admin(update):
+        if pb_job.get("secret"):
+            try:
+                await update.message.delete()
+            except BadRequest:
+                pass
+        pb_job["future"].set_result(("text", text.strip()))
+        await delete_now(update.get_bot(), update.effective_chat.id, pb_job.pop("ask_ids", []))
+        await reply(update, "✅ Received. Continuing in My Browser…", kind="temp")
+        return
+
     job = context.application.bot_data.get("job")
     if job and job.get("future") and not job["future"].done():
         if job.get("secret"):
@@ -3287,7 +3868,99 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if waiting and PROMPT_MSGS.get(update.effective_chat.id):
         await delete_now(update.get_bot(), update.effective_chat.id,
                          [PROMPT_MSGS.pop(update.effective_chat.id)])
-    if waiting == "key":
+    if waiting == "pb_key":
+        key = text.strip()
+        try:
+            await update.message.delete()
+        except BadRequest:
+            pass
+        pb.pb_set("gemini_api_key", key)
+        ud["await"] = None
+        await reply(update, "✅ My Browser Gemini API key saved.", kind="temp")
+        await show_pb_key_menu(update, context, edit=False)
+    elif waiting in ("pb_model_main", "pb_model_backup"):
+        slot = "main_model" if waiting.endswith("main") else "backup_model"
+        pb.pb_set(slot, text.strip())
+        ud["await"] = None
+        await reply(update, f"✅ My Browser {slot.replace('_', ' ')} saved: <code>{esc(text.strip())}</code>", kind="temp")
+        await show_pb_model_menu(update, context, edit=False)
+    elif waiting == "pb_cmd":
+        ud["await"] = None
+        raw_cmd = text.strip()
+        m_u = re.search(r"https?://[^\s)\]>\"']+", raw_cmd)
+        s_url = m_u.group(0).rstrip(".,;)") if m_u else ""
+        await launch_pb_job(update, context, goal=raw_cmd, start_url=s_url)
+    elif waiting == "pb_rec_name":
+        draft = ud.setdefault("pb_rec_draft", {"name": "", "url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft["name"] = text.strip()[:50]
+        ud["await"] = "pb_rec_url"
+        await reply(
+            update,
+            f"📌 Recipe: <b>{esc(draft['name'])}</b>\n\n"
+            "🔗 Send the starting website link (or type <code>skip</code> to start from whichever page is open).",
+            M([[B("❌ Cancel", callback_data="pb:rec:cancel")]]),
+            kind="prompt",
+        )
+    elif waiting == "pb_rec_url":
+        draft = ud.setdefault("pb_rec_draft", {"name": "Recipe", "url": "", "instructions": "", "ai_plan": "", "photos": []})
+        if text.strip().lower() in ("skip", "none", "-"):
+            draft["url"] = ""
+        else:
+            u = normalize_url(text)
+            if not u:
+                m_u = re.search(r"https?://[^\s)\]>\"']+", text)
+                u = normalize_url(m_u.group(0).rstrip(".,;)")) if m_u else ""
+            draft["url"] = u or ""
+        ud["await"] = "pb_rec_inst"
+        await reply(
+            update,
+            "📝 Now write the instructions for this recipe (English, Bengali, or Banglish — write naturally!).",
+            M([[B("❌ Cancel", callback_data="pb:rec:cancel")]]),
+            kind="prompt",
+        )
+    elif waiting == "pb_rec_inst":
+        draft = ud.setdefault("pb_rec_draft", {"name": "Recipe", "url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft["instructions"] = text.strip()
+        ud["await"] = "pb_rec_photos"
+        await reply(
+            update,
+            "📸 <b>Optional: Send Marked Screenshots</b>\n\n"
+            "Send 1 or more marked screenshots, or tap <b>🤖 Analyze &amp; Review</b> below.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="pb:rec:analyze")],
+                [B("❌ Cancel", callback_data="pb:rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+    elif waiting == "pb_rec_photos":
+        draft = ud.get("pb_rec_draft")
+        if draft is not None:
+            draft["instructions"] = (draft.get("instructions", "") + "\n" + text.strip()).strip()
+        await reply(
+            update,
+            "📝 Extra note added. Send screenshots or tap <b>🤖 Analyze &amp; Review</b>.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="pb:rec:analyze")],
+                [B("❌ Cancel", callback_data="pb:rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+    elif waiting == "pb_rec_clarify":
+        draft = ud.pop("pb_rec_draft", None)
+        ud["await"] = None
+        if draft and draft.get("name"):
+            draft["instructions"] = (draft.get("instructions", "") + "\n\nClarification: " + text.strip()).strip()
+            pb.pb_save_recipe(
+                draft["name"],
+                draft.get("url", ""),
+                draft["instructions"],
+                ai_plan=draft.get("ai_plan", ""),
+                guide_images_bytes=draft.get("photos") or [],
+            )
+            pb.pb_set("active_recipe", draft["name"])
+            await reply(update, f"✅ Recipe <b>{esc(draft['name'])}</b> saved &amp; set Active!", kind="temp")
+        await show_pb_recipe_menu(update, context, edit=False)
+    elif waiting == "key":
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
         await handle_model_text(update, context, text, waiting.split("_")[1])
@@ -3514,6 +4187,21 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          [PROMPT_MSGS.pop(update.effective_chat.id)])
 
     # 1b) Adding one or more marked reference screenshots to a custom recipe
+    if waiting == "pb_rec_photos":
+        draft = ud.setdefault("pb_rec_draft", {"name": "Recipe", "url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft.setdefault("photos", []).append(photo_bytes)
+        cnt = len(draft["photos"])
+        await reply(
+            update,
+            f"📸 Saved marked screenshot <b>#{cnt}</b> for My Browser recipe. Send more or tap <b>🤖 Analyze &amp; Review</b>.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="pb:rec:analyze")],
+                [B("❌ Cancel", callback_data="pb:rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+        return
+
     if waiting == "rec_photos":
         draft = ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})
         draft.setdefault("photos", []).append(photo_bytes)
@@ -3614,6 +4302,8 @@ async def on_startup(app: Application):
 
 
 async def on_shutdown(app: Application):
+    await pb.close_browser()
+    await pb.close_browser()
     pw = app.bot_data.get("pw")
     if pw:
         await pw.stop()
