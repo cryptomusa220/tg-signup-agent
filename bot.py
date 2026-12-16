@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.3"
+VERSION = "5.4"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -446,7 +446,70 @@ def status_text() -> str:
     )
 
 
-def main_text(uid: int | None = None) -> str:
+_COUNTRY_NAMES = {
+    "US": "United States", "USA": "United States",
+    "CA": "Canada", "GB": "United Kingdom", "UK": "United Kingdom",
+    "BD": "Bangladesh", "IN": "India", "PK": "Pakistan",
+    "DE": "Germany", "FR": "France", "NL": "Netherlands",
+    "SG": "Singapore", "AU": "Australia", "JP": "Japan",
+    "BR": "Brazil", "MX": "Mexico", "IT": "Italy", "ES": "Spain",
+    "SE": "Sweden", "CH": "Switzerland", "IE": "Ireland", "PL": "Poland",
+    "TR": "Turkey", "AE": "United Arab Emirates", "SA": "Saudi Arabia",
+    "MY": "Malaysia", "ID": "Indonesia", "PH": "Philippines", "VN": "Vietnam",
+    "KR": "South Korea", "HK": "Hong Kong", "TW": "Taiwan", "NZ": "New Zealand",
+    "RU": "Russia", "UA": "Ukraine", "ZA": "South Africa", "NG": "Nigeria",
+}
+_NAME_TO_CODE = {v.lower(): k for k, v in _COUNTRY_NAMES.items() if len(k) == 2}
+_NAME_TO_CODE["united kingdom"] = "UK"
+_NAME_TO_CODE["united states"] = "US"
+
+
+def _fmt_country_badge(info: dict | None) -> str:
+    if not info:
+        return "Unknown"
+    raw = str(info.get("country") or "").strip()
+    if not raw:
+        return "Unknown"
+    up = raw.upper()
+    if up in _COUNTRY_NAMES:
+        code = "UK" if up == "GB" else ("US" if up == "USA" else up)
+        return f"{code} ({_COUNTRY_NAMES[up]})"
+    code = _NAME_TO_CODE.get(raw.lower())
+    if code:
+        return f"{code} ({raw})"
+    return raw
+
+
+async def _get_live_proxy_badge(app: Application) -> str:
+    s = store.load()
+    raw = store.active_proxy_string()
+    cache_key = raw or "DIRECT"
+    cache = app.bot_data.get("ip_badge_cache") or {}
+    now = time.time()
+    if cache.get("key") == cache_key and (now - float(cache.get("ts") or 0)) < 25.0:
+        country_txt = cache.get("country") or "Unknown"
+    else:
+        country_txt = "Unknown"
+        pw = app.bot_data.get("pw")
+        if pw:
+            try:
+                parsed = br.parse_proxy(raw) if raw else None
+                info = await br.check_ip(pw, parsed, timeout_ms=3500)
+                country_txt = _fmt_country_badge(info)
+            except Exception:  # noqa: BLE001
+                country_txt = "Offline" if raw else "Unknown"
+        app.bot_data["ip_badge_cache"] = {"key": cache_key, "ts": now, "country": country_txt}
+
+    if raw:
+        try:
+            num = s["proxies"].index(raw) + 1
+        except ValueError:
+            num = "?"
+        return f"Proxy #{num} — {country_txt}"
+    return f"Direct — {country_txt}"
+
+
+def main_text(uid: int | None = None, proxy_badge: str | None = None) -> str:
     if not _uid_is_admin(uid):
         active_rec = store.get_active_recipe()
         rec_line = f"\n📚 <b>Active Recipe:</b> <code>{esc(active_rec['domain'])}</code>" if active_rec else ""
@@ -458,7 +521,31 @@ def main_text(uid: int | None = None) -> str:
             + rec_line
             + "\n\nChoose an option below to get started."
         )
-    return "🏠 <b>Main Menu</b>\n\n" + status_text()
+    s = store.load()
+    es = store.email_stats()
+    em_on = s.get("use_backup_emails", True)
+    em_txt = f"{'✅ On' if em_on else '⛔ Off'} ({es['unused']}/{es['total']})"
+    if proxy_badge is None:
+        raw = store.active_proxy_string()
+        if raw:
+            num = s["proxies"].index(raw) + 1 if raw in s["proxies"] else "?"
+            proxy_badge = f"Proxy #{num}"
+        else:
+            proxy_badge = "Direct"
+    return (
+        "🏠 <b>Main Menu</b>\n\n"
+        f"📲 Device: <b>{device_label()}</b>\n"
+        f"🌐 Proxy: <b>{esc(proxy_badge)}</b>\n"
+        f"📧 Backup Emails: <b>{em_txt}</b>\n"
+        f"🏷 Version: <b>{VERSION}</b>"
+    )
+
+
+async def render_main_text(app: Application, uid: int | None = None) -> str:
+    if not _uid_is_admin(uid):
+        return main_text(uid)
+    badge = await _get_live_proxy_badge(app)
+    return main_text(uid, proxy_badge=badge)
 
 
 HELP = (
@@ -517,7 +604,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
     context.user_data["await"] = None
-    await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)))
+    await reply(update, await render_main_text(context.application, _uid_of(update)), kb_main(_uid_of(update)))
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1334,7 +1421,10 @@ async def show_accounts_menu(update, context, edit=True):
         lines.append(f"• {esc(a.get('site'))}: {esc(a.get('email'))} ({esc(a.get('created_at'))})")
     rows = []
     if items:
-        rows.append([B("📄 Download Accounts File", callback_data="acc:file")])
+        rows.append([
+            B("📄 Download File", callback_data="acc:file"),
+            B("🗑 Delete All", callback_data="acc:del_ask"),
+        ])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
 
@@ -2620,7 +2710,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu":
         ud["await"] = None
-        await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)), edit=True)
+        await reply(update, await render_main_text(context.application, _uid_of(update)), kb_main(_uid_of(update)), edit=True)
     elif data == "menu:account":
         ud["await"] = None
         await reply(update, "🧰 <b>Account &amp; Data</b>\nChoose a section below.", kb_account_menu(), edit=True)
@@ -2686,7 +2776,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_admin_menu(update, context, edit=True)
     elif data == "auto_details:toggle":
         store.set("auto_saved_details", not store.get("auto_saved_details"))
-        await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)), edit=True)
+        await reply(update, await render_main_text(context.application, _uid_of(update)), kb_main(_uid_of(update)), edit=True)
     elif data == "su:change_url":
         if "su" not in ud:
             ud["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
@@ -2915,6 +3005,24 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_accounts_menu(update, context)
     elif data == "acc:file":
         await send_accounts_file(update, context)
+    elif data == "acc:del_ask":
+        items = store.list_accounts()
+        if not items:
+            await show_accounts_menu(update, context)
+        else:
+            await reply(
+                update,
+                f"🗑 <b>Delete Saved Accounts?</b>\n\nThis will permanently delete all <b>{len(items)}</b> saved accounts.",
+                M([
+                    [B("🗑 Yes, Delete All", callback_data="acc:del_go")],
+                    [B("◀️ Cancel", callback_data="acc:menu")],
+                ]),
+                edit=True,
+            )
+    elif data == "acc:del_go":
+        removed_n = store.clear_accounts()
+        await reply(update, f"🗑 Deleted <b>{removed_n}</b> saved account(s).", kind="temp")
+        await show_accounts_menu(update, context, edit=False)
     elif data == "proxy:off":
         store.set("active_proxy", None)
         await show_proxy_menu(update, context, edit=True)
@@ -3376,7 +3484,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if url:
             await start_signup_flow(update, context, url)
         else:
-            await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)))
+            await reply(update, await render_main_text(context.application, _uid_of(update)), kb_main(_uid_of(update)))
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):

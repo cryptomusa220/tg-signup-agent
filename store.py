@@ -647,6 +647,15 @@ def list_accounts() -> list[dict]:
         return []
 
 
+def clear_accounts() -> int:
+    items = list_accounts()
+    cnt = len(items)
+    _ensure_dirs()
+    with _lock:
+        _accounts_file().write_text("[]", encoding="utf-8")
+    return cnt
+
+
 # ---------------------------------------------------------------- proxy list helpers
 
 def mark_dead(raws) -> None:
