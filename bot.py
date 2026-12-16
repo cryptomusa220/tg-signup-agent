@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.0"
+VERSION = "5.1"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -2986,20 +2986,44 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_guide_text(update, context, text)
     elif waiting == "rec_url":
         url = normalize_url(text)
+        embedded_inst = ""
+        if not url:
+            m_url = re.search(r"https?://[^\s)\]>\"']+", text)
+            if m_url:
+                url = normalize_url(m_url.group(0).rstrip(".,;)"))
+                if url and len(text.strip().splitlines()) > 1:
+                    embedded_inst = text.strip()
         if not url:
             await reply(update, "❌ That does not look like a valid link. Please send the website URL again, or tap Cancel.",
                         M([[B("❌ Cancel", callback_data="rec:cancel")]]), kind="prompt")
             return
-        ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})["url"] = url
-        ud["await"] = "rec_inst"
-        await reply(
-            update,
-            f"🔗 Site: <code>{esc(url)}</code>\n\n"
-            "📝 Now write the step-by-step instructions for signing up on this site\n"
-            "<i>(e.g., where to click, what fields to fill, how verification works).</i>",
-            M([[B("❌ Cancel", callback_data="rec:cancel")]]),
-            kind="prompt",
-        )
+        draft = ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft["url"] = url
+        if embedded_inst:
+            draft["instructions"] = embedded_inst
+            ud["await"] = "rec_photos"
+            await reply(
+                update,
+                f"🔗 Site: <code>{esc(url)}</code>\n"
+                "✅ Instructions captured automatically!\n\n"
+                "📸 <b>Optional: Send Marked Screenshots</b>\n"
+                "Send 1 or more marked screenshots, or tap <b>🤖 Analyze &amp; Review</b> below.",
+                M([
+                    [B("🤖 Analyze & Review", callback_data="rec:analyze")],
+                    [B("❌ Cancel", callback_data="rec:cancel")],
+                ]),
+                kind="prompt",
+            )
+        else:
+            ud["await"] = "rec_inst"
+            await reply(
+                update,
+                f"🔗 Site: <code>{esc(url)}</code>\n\n"
+                "📝 Now write the step-by-step instructions for signing up on this site\n"
+                "<i>(e.g., where to click, what fields to fill, how verification works).</i>",
+                M([[B("❌ Cancel", callback_data="rec:cancel")]]),
+                kind="prompt",
+            )
     elif waiting == "rec_inst":
         draft = ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})
         draft["instructions"] = text.strip()
