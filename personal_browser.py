@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import shutil
@@ -38,12 +39,15 @@ PB_DEFAULTS = {
     "backup_model": "",
     "active_recipe": "",
     "last_url": "https://mail.google.com/",
+    "cdp_url": "",
 }
 
 _pb_lock = threading.Lock()
 _ctx_lock = asyncio.Lock()
+_active_cdp_browser = None
 _active_ctx: BrowserContext | None = None
 _active_page: Page | None = None
+_cdp_session = None
 _live_server: asyncio.AbstractServer | None = None
 _live_port: int = 0
 _live_status: str = 'Idle'
@@ -252,8 +256,8 @@ def pb_format_recipe_export(name: str) -> str:
 # ---------------------------------------------------------------- persistent browser lifecycle
 
 async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
-    """Open (or reuse) the single persistent Chromium profile (direct connection, no proxy)."""
-    global _active_ctx, _active_page
+    """Open (or reuse) the single persistent Chrome/Chromium profile (or connect to Real Chrome CDP)."""
+    global _active_cdp_browser, _active_ctx, _active_page, _cdp_session
     _ensure_pb_dirs()
     async with _ctx_lock:
         if _active_ctx is not None:
@@ -263,13 +267,37 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
                     return _active_page
                 if pages:
                     _active_page = pages[-1]
+                    _cdp_session = None
                     return _active_page
                 _active_page = await _active_ctx.new_page()
+                _cdp_session = None
                 return _active_page
             except Exception:  # noqa: BLE001
+                _active_cdp_browser = None
                 _active_ctx = None
                 _active_page = None
+                _cdp_session = None
 
+        # Option A: Connect to a real running Chrome browser via CDP (zero captcha, real profile!)
+        cdp_url = (pb_get("cdp_url") or "").strip()
+        if cdp_url:
+            browser = await pw.chromium.connect_over_cdp(cdp_url, timeout=10000)
+            _active_cdp_browser = browser
+            ctx = browser.contexts[0] if browser.contexts else await browser.new_context(viewport=br.VIEWPORT)
+            _active_ctx = ctx
+            _active_page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            _cdp_session = None
+            _active_page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
+
+            def _on_cdp_page(p: Page):
+                global _active_page, _cdp_session
+                _active_page = p
+                _cdp_session = None
+
+            ctx.on("page", _on_cdp_page)
+            return _active_page
+
+        # Option B: Managed persistent profile in data/personal_browser/profile/
         args = [
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
@@ -286,16 +314,21 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
                 "--disable-software-rasterizer",
                 "--renderer-process-limit=2",
             ])
+        # Clean non-HeadlessChrome User-Agent matching OS so Google Search / DDG do not flag HeadlessChrome
+        clean_ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+            if sys.platform.startswith("linux")
+            else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        )
         launch_kwargs = {
             "user_data_dir": str(PB_PROFILE_DIR),
             "headless": headless,
             "args": args,
             "ignore_default_args": ["--enable-automation"],
             "viewport": br.VIEWPORT,
+            "user_agent": clean_ua,
             "locale": "en-US",
         }
-        # Prefer real Chrome (PC) or full Chromium channel (new headless, not headless_shell)
-        # so Google Sign-In does not flag the browser as automated/insecure.
         channels = (["chrome", "chromium", None] if not sys.platform.startswith("linux") else ["chromium", None])
         ctx = None
         last_err = None
@@ -318,11 +351,13 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
             pass
         _active_ctx = ctx
         _active_page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        _cdp_session = None
         _active_page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
 
         def _on_new_page(p: Page):
-            global _active_page
+            global _active_page, _cdp_session
             _active_page = p
+            _cdp_session = None
 
         ctx.on("page", _on_new_page)
         return _active_page
@@ -341,9 +376,20 @@ async def stop_live_view() -> None:
 
 
 async def close_browser() -> None:
-    global _active_ctx, _active_page
+    global _active_cdp_browser, _active_ctx, _active_page, _cdp_session
     await stop_live_view()
     async with _ctx_lock:
+        _cdp_session = None
+        if _active_cdp_browser is not None:
+            # Disconnect only; keep user's real Chrome window running
+            try:
+                await _active_cdp_browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _active_cdp_browser = None
+            _active_ctx = None
+            _active_page = None
+            return
         if _active_ctx is not None:
             try:
                 await _active_ctx.close()
@@ -424,6 +470,8 @@ def parse_cookie_json(raw_text: str, default_domain: str = ".google.com") -> lis
             exp = item.get("expires", item.get("expirationDate"))
             if isinstance(exp, (int, float)) and exp > 0:
                 c["expires"] = float(exp)
+            else:
+                c["expires"] = float(time.time() + 180 * 86400)
             cleaned.append(c)
         if not cleaned:
             raise ValueError("No valid cookies found in JSON")
@@ -451,6 +499,7 @@ def parse_cookie_json(raw_text: str, default_domain: str = ".google.com") -> lis
         if not name or not value or " " in name or "\n" in name or name in seen:
             continue
         seen.add(name)
+        default_exp = float(time.time() + 180 * 86400)
         if name.startswith("__Host-"):
             target_host = host_hint or "mail.google.com"
             cleaned.append({
@@ -458,6 +507,7 @@ def parse_cookie_json(raw_text: str, default_domain: str = ".google.com") -> lis
                 "value": value,
                 "url": f"https://{target_host}/",
                 "secure": True,
+                "expires": default_exp,
             })
         else:
             cleaned.append({
@@ -467,6 +517,7 @@ def parse_cookie_json(raw_text: str, default_domain: str = ".google.com") -> lis
                 "path": "/",
                 "secure": True,
                 "sameSite": "Lax",
+                "expires": default_exp,
             })
     if not cleaned:
         raise ValueError("Could not parse cookies. Send Cookie-Editor JSON or raw cookie string (name=value; ...).")
@@ -578,6 +629,10 @@ img.addEventListener('click', (ev)=>{
   const r = img.getBoundingClientRect();
   const x = Math.round((ev.clientX - r.left) * (vw / r.width));
   const y = Math.round((ev.clientY - r.top) * (vh / r.height));
+  const ring = document.createElement('div');
+  ring.style.cssText = 'position:fixed;left:'+(ev.clientX-12)+'px;top:'+(ev.clientY-12)+'px;width:24px;height:24px;border:2px solid #38bdf8;border-radius:50%;pointer-events:none;z-index:99';
+  document.body.appendChild(ring);
+  setTimeout(()=>ring.remove(), 350);
   post('/click', {x, y});
 });
 document.getElementById('url').addEventListener('keydown', e=>{ if(e.key==='Enter') goUrl(); });
@@ -604,8 +659,8 @@ function tick(){
   next.onerror = ()=>{ busy = false; };
   next.src = '/frame.jpg?t=' + Date.now();
 }
-setInterval(tick, 900);
-setInterval(pollStatus, 1800);
+setInterval(tick, 1200);
+setInterval(pollStatus, 2500);
 pollStatus();
 </script>
 </body>
@@ -624,23 +679,38 @@ def _lan_ip() -> str:
         return ""
 
 
-async def _get_live_frame() -> bytes:
-    global _last_frame, _last_frame_ts
+async def _get_live_frame(force: bool = False) -> bytes:
+    global _last_frame, _last_frame_ts, _cdp_session
     now = time.monotonic()
-    if _last_frame and (now - _last_frame_ts) < 0.45:
+    if not force and _last_frame and (now - _last_frame_ts) < 0.7:
         return _last_frame
     async with _frame_lock:
         now = time.monotonic()
-        if _last_frame and (now - _last_frame_ts) < 0.45:
+        if not force and _last_frame and (now - _last_frame_ts) < 0.7:
             return _last_frame
         if _active_page and not _active_page.is_closed():
             try:
-                _last_frame = await _active_page.screenshot(
-                    type="jpeg", quality=62, timeout=8000, animations="disabled"
+                # Fast CDP screenshot (skips Playwright font/layout wait — 3-5x faster on Termux)
+                if _cdp_session is None:
+                    _cdp_session = await _active_page.context.new_cdp_session(_active_page)
+                res = await asyncio.wait_for(
+                    _cdp_session.send(
+                        "Page.captureScreenshot",
+                        {"format": "jpeg", "quality": 46, "optimizeForSpeed": True},
+                    ),
+                    timeout=5.0,
                 )
+                _last_frame = base64.b64decode(res["data"])
                 _last_frame_ts = time.monotonic()
             except Exception:  # noqa: BLE001
-                pass
+                _cdp_session = None
+                try:
+                    _last_frame = await _active_page.screenshot(
+                        type="jpeg", quality=48, timeout=6000, animations="disabled"
+                    )
+                    _last_frame_ts = time.monotonic()
+                except Exception:  # noqa: BLE001
+                    pass
     return _last_frame
 
 

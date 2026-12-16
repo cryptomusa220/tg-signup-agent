@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.8"
+VERSION = "5.9"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -2715,7 +2715,7 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
         "🖥️ <b>My Browser (Persistent Personal Browser)</b>",
         "<i>Stays logged into multiple Gmail accounts &amp; runs custom commands/recipes with zero auto-cancel.</i>",
         "",
-        f"💾 Profile: <b>{'Saved' if prof_ok else 'Fresh / Empty'}</b>",
+        f"💾 Mode: <b>{'🔌 Real Chrome (' + esc(pb.pb_get('cdp_url')) + ')' if (pb.pb_get('cdp_url') or '').strip() else ('Persistent Profile (Saved)' if prof_ok else 'Persistent Profile (Fresh)')}</b>",
         f"🔑 API Key: <b>{key_txt}</b>",
         f"🤖 Models: <b>{esc(main_txt)}</b>" + (f" | 🛟 {esc(back_txt)}" if eff_back else ""),
         f"📚 Recipes: <b>{recs_cnt}</b> | ⭐ Active: {act_txt}",
@@ -2726,7 +2726,8 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
         [B("📺 Live View", callback_data="pb:live"), B("📸 Screenshot", callback_data="pb:shot")],
         [B("📚 My Browser Recipes", callback_data="pb:rec:menu")],
         [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
-        [B("🗑 Reset Profile", callback_data="pb:reset_ask"), B("◀️ Main Menu", callback_data="menu")],
+        [B("🔌 Real Chrome (PC)", callback_data="pb:cdp"), B("🗑 Reset Profile", callback_data="pb:reset_ask")],
+        [B("◀️ Main Menu", callback_data="menu")],
     ]
     await reply(update, "\n".join(lines), M(rows), edit=edit)
 
@@ -3357,6 +3358,38 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if 0 <= i < len(recs):
             pb.pb_delete_recipe(recs[i][0])
         await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:cdp":
+        cur_cdp = (pb.pb_get("cdp_url") or "").strip()
+        ud["await"] = "pb_cdp"
+        await reply(
+            update,
+            "🔌 <b>Connect Real Chrome Profile (PC / Zero Captcha)</b>\n\n"
+            f"Current: <code>{esc(cur_cdp) if cur_cdp else 'Off (using built-in persistent profile)'}</code>\n\n"
+            "<b>How to use on Windows PC:</b>\n"
+            "1. Open Command Prompt / Win+R and run:\n"
+            "<code>chrome.exe --remote-debugging-port=9222 --user-data-dir=\"C:\\MyBotChrome\"</code>\n"
+            "2. Log into your Gmail accounts normally in that Chrome window.\n"
+            "3. Send <code>http://127.0.0.1:9222</code> here to connect!\n\n"
+            "<i>Send <code>off</code> to disconnect and go back to built-in profile.</i>",
+            M([
+                [B("🔌 Connect Default (127.0.0.1:9222)", callback_data="pb:cdp_default")],
+                [B("❌ Disconnect (Use Built-in)", callback_data="pb:cdp_off")],
+                [B("◀️ Back", callback_data="pb:menu")],
+            ]),
+            edit=True,
+        )
+    elif data == "pb:cdp_default":
+        ud.pop("await", None)
+        await pb.close_browser()
+        pb.pb_set("cdp_url", "http://127.0.0.1:9222")
+        await reply(update, "✅ Real Chrome CDP set to <code>http://127.0.0.1:9222</code>.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
+    elif data == "pb:cdp_off":
+        ud.pop("await", None)
+        await pb.close_browser()
+        pb.pb_set("cdp_url", "")
+        await reply(update, "✅ Switched back to built-in persistent profile.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
     elif data == "pb:cookies":
         ud["await"] = "pb_cookies"
         await reply(
@@ -3927,6 +3960,19 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = None
         await reply(update, f"✅ My Browser {slot.replace('_', ' ')} saved: <code>{esc(text.strip())}</code>", kind="temp")
         await show_pb_model_menu(update, context, edit=False)
+    elif waiting == "pb_cdp":
+        ud.pop("await", None)
+        val = text.strip()
+        await pb.close_browser()
+        if val.lower() in ("off", "none", "clear", "disable"):
+            pb.pb_set("cdp_url", "")
+            await reply(update, "✅ Disconnected Real Chrome. Using built-in persistent profile.", kind="temp")
+        else:
+            if not val.startswith("http"):
+                val = "http://" + val
+            pb.pb_set("cdp_url", val)
+            await reply(update, f"✅ Real Chrome CDP set to <code>{esc(val)}</code>.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
     elif waiting == "pb_cookies":
         ud.pop("await", None)
         try:
