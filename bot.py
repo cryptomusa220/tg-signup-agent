@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.5"
+VERSION = "4.6"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -1309,7 +1309,7 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
     if loop_count is None:
         context.user_data["su_pending_url"] = url
         context.user_data["await"] = "su_loop_count"
-        unused_cnt = store.unused_email_count() if s.get("use_backup_emails", True) else 0
+        unused_cnt = store.email_stats().get("unused", 0) if s.get("use_backup_emails", True) else 0
         extra = (
             f"\n📧 Unused backup emails available: <b>{unused_cnt}</b>"
             if s.get("use_backup_emails", True)
