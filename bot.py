@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.2"
+VERSION = "5.3"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -1177,7 +1177,8 @@ async def show_recipe_menu(update, context, edit=True):
             star = "⭐ " if is_act else ""
             lines.append(f"{i + 1}. {star}<b>{esc(domain)}</b> ({esc(n)})")
             rows.append([
-                B(f"{'✅ ' if is_act else '⭐ '}{i + 1}. {domain[:22]}", callback_data=f"rec:view:{i}"),
+                B(f"{'✅ ' if is_act else '⭐ '}{i + 1}. {domain[:18]}", callback_data=f"rec:view:{i}"),
+                B("👁️", callback_data=f"rec:export:{i}"),
                 B("🗑", callback_data=f"rec:del:{i}"),
             ])
     else:
@@ -1216,6 +1217,7 @@ async def show_recipe_detail(update, context, idx: int, edit=True):
         lines.append(f"\n📸 Marked screenshots attached: <b>{n_imgs}</b>")
     rows = [
         [B("🚫 Unselect Active" if is_act else "⭐ Set as Active Recipe", callback_data=f"rec:activate:{idx}")],
+        [B("👁️ View / Copy Full Recipe", callback_data=f"rec:export:{idx}")],
         [B("🗑 Delete Recipe", callback_data=f"rec:del:{idx}")],
         [B("◀️ Back to Recipes", callback_data="rec:menu")],
     ]
@@ -1250,12 +1252,14 @@ async def analyze_recipe_with_ai(update, context):
     await reply(update, "🤖 Analyzing your recipe instructions &amp; screenshots with Gemini…", kind="temp")
     sys_prompt = (
         "You are an expert browser-automation recipe planner. The user is teaching a signup bot "
-        "how to sign up on a website using text instructions and optional marked screenshots "
-        "(where colored circles/arrows highlight buttons or fields). "
+        "how to sign up on a website. Their instructions may be written in Bengali, Banglish, or casual English, "
+        "and may include marked screenshots (colored circles/arrows showing where to click or type). "
+        "Understand their natural-language instructions completely and convert them into a clear, actionable, "
+        "numbered English step-by-step signup recipe that the browser agent can follow directly. "
         "Return ONLY valid JSON with three keys: "
-        '{"summary": "concise numbered step-by-step plan in clear English (max 8 lines)", '
+        '{"summary": "clear numbered English step-by-step recipe (Step 1: ..., Step 2: ..., up to 12 steps)", '
         '"required_fields": ["list of needed user inputs from: name, dob, gender, password, username, phone, referral_code, id_photo, card"], '
-        '"questions": ["at most 2 short clarifying questions ONLY if critical steps are unclear, otherwise []"]}.'
+        '"questions": ["at most 2 short clarifying questions ONLY if a critical step is genuinely unclear, otherwise []"]}.'
     )
     parts = [
         gemini.text_part(
@@ -2988,6 +2992,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("rec:view:"):
         i = int(data.split(":")[2])
         await show_recipe_detail(update, context, i)
+    elif data.startswith("rec:export:"):
+        recs = store.list_recipes()
+        i = int(data.split(":")[2])
+        if 0 <= i < len(recs):
+            dom = recs[i][0]
+            txt = store.format_recipe_export(dom)
+            if not txt:
+                await reply(update, "No recipe details saved yet.", kind="temp")
+            elif len(txt) <= 3600:
+                await update.effective_chat.send_message(
+                    f"👁️ <b>Updated Recipe — {esc(dom)}</b>\n"
+                    f"<i>Tap to copy and paste into any account's ➕ Add Recipe:</i>\n\n"
+                    f"<pre>{esc(txt)}</pre>",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                bio = io.BytesIO(txt.encode("utf-8"))
+                bio.name = f"recipe_{dom}.txt"
+                await update.effective_chat.send_document(
+                    document=bio,
+                    caption=f"👁️ Full updated recipe for {dom} (copy-paste into ➕ Add Recipe).",
+                )
     elif data.startswith("rec:activate:"):
         recs = store.list_recipes()
         i = int(data.split(":")[2])
@@ -3204,8 +3230,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(
                 update,
                 f"🔗 Site: <code>{esc(url)}</code>\n\n"
-                "📝 Now write the step-by-step instructions for signing up on this site\n"
-                "<i>(e.g., where to click, what fields to fill, how verification works).</i>",
+                "📝 Now write how to sign up on this site (English, Bengali, or Banglish — write naturally!).\n"
+                "<i>Gemini will automatically understand and convert it into clean step-by-step instructions.</i>",
                 M([[B("❌ Cancel", callback_data="rec:cancel")]]),
                 kind="prompt",
             )

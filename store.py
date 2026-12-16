@@ -499,6 +499,75 @@ def list_recipes():
     return out
 
 
+def _fmt_step_line(idx: int, st: dict) -> str:
+    act = str(st.get("action") or "").strip().lower()
+    desc = str(st.get("desc") or "").strip()
+    val = str(st.get("value") or "").strip()
+    loc = st.get("locator") or {}
+    target = loc.get("text") or loc.get("css") or loc.get("tag") or ""
+    if desc:
+        if val and val not in desc and act in ("type", "select", "goto", "upload"):
+            return f"Step {idx}: {desc} ({act}: {val})"
+        return f"Step {idx}: {desc}"
+    if act == "click":
+        return f"Step {idx}: Click {target}"
+    if act == "type":
+        return f"Step {idx}: Type {val} into {target}"
+    if act == "select":
+        return f"Step {idx}: Select {val} in {target}"
+    if act == "upload":
+        return f"Step {idx}: Upload {val or '{{id_photo}}'} to {target}"
+    if act == "ask":
+        return f"Step {idx}: Ask user for {st.get('key') or val or 'input'}"
+    if act == "wait":
+        return f"Step {idx}: Wait {st.get('seconds') or 3}s"
+    if act == "goto":
+        return f"Step {idx}: Open {val}"
+    return f"Step {idx}: {act} {val or target}".strip()
+
+
+def format_recipe_export(domain: str) -> str:
+    """Format a complete, copy-pasteable recipe (URL + instructions + AI plan + all auto-updated recorded flows)."""
+    rec = load_recipe(domain)
+    if not rec:
+        return ""
+    url = (rec.get("start_url") or f"https://{domain}").strip()
+    lines = [f"Site: {url}"]
+    req = list(rec.get("required_fields") or [])
+    if req:
+        lines.append("Required Info: " + ", ".join(req))
+
+    ai_plan = (rec.get("ai_plan") or "").strip()
+    inst = (rec.get("instructions") or "").strip()
+    if ai_plan:
+        lines.append("")
+        lines.append("Recipe Steps (AI Plan):")
+        lines.append(ai_plan)
+    elif inst:
+        lines.append("")
+        lines.append("Recipe Instructions:")
+        lines.append(inst)
+
+    if inst and ai_plan and inst != ai_plan:
+        lines.append("")
+        lines.append("Original Notes:")
+        lines.append(inst[:800])
+
+    variants = _extract_variants(rec)
+    if variants:
+        lines.append("")
+        lines.append(f"Auto-Updated Working Flows ({len(variants)} saved):")
+        for v_idx, v in enumerate(variants, 1):
+            vm = v.get("verify_method") or "any"
+            saved_at = v.get("saved_at") or ""
+            hdr = f"--- Flow #{v_idx} (mode: {vm}" + (f", updated: {saved_at}" if saved_at else "") + ") ---"
+            lines.append(hdr)
+            for s_idx, st in enumerate(v.get("steps") or [], 1):
+                lines.append(_fmt_step_line(s_idx, st))
+
+    return "\n".join(lines)
+
+
 def get_active_recipe() -> dict | None:
     dom = (get("active_recipe") or "").strip()
     if not dom:
