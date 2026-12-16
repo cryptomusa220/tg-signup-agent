@@ -328,21 +328,26 @@ def by_agent_id(page: Page, agent_id):
 # ---------------------------------------------------------------- actions
 
 async def open_url(page: Page, url: str):
-    """Open a URL without waiting for every slow script/ad on heavy sites.
+    """Open the starting page and wait for scripts/JS handlers to finish loading.
 
-    Only fails if the site sends nothing at all within 60 seconds.
+    Fails if the site sends nothing at all within 50 seconds.
     """
     try:
-        await page.goto(url, wait_until="commit", timeout=40000)
+        await page.goto(url, wait_until="commit", timeout=50000)
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
-            "The site did not respond within 40 seconds. Check the link, your internet connection and the proxy."
+            "The site did not respond within 50 seconds. Check the link, your internet connection and the proxy."
         ) from e
     try:
-        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        await page.wait_for_load_state("domcontentloaded", timeout=25000)
     except Exception:  # noqa: BLE001 - slow page: carry on with what has loaded
         pass
-    await asyncio.sleep(1.0)
+    try:
+        # Wait for JS bundles / hydration so buttons like Continue work on the first click.
+        await page.wait_for_load_state("load", timeout=15000)
+    except Exception:  # noqa: BLE001 - slow third-party asset: carry on
+        pass
+    await asyncio.sleep(1.5)
 
 
 async def settle(page: Page, quick: bool = False):

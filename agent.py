@@ -334,7 +334,7 @@ class SignupJob:
 
     async def _shot(self) -> bytes | None:
         try:
-            return await self.page.screenshot(type="jpeg", quality=70)
+            return await self.page.screenshot(type="jpeg", quality=70, timeout=12000, animations="disabled")
         except Exception:  # noqa: BLE001
             return None
 
@@ -834,29 +834,64 @@ class SignupJob:
         return False
 
     async def _wait_card_confirm_failed(self, before_sig: str, before_url: str) -> bool:
-        """After clicking Confirm on a card form, wait up to ~12s. Return True ONLY if card failed."""
-        for _ in range(15):
-            await asyncio.sleep(0.8)
+        """After clicking Confirm on a card form, wait patiently while Processing... (up to 60s).
+
+        Returns True ONLY if the card genuinely failed (error shown, or processing finished and
+        stayed on the card form). Never declares failure while Processing... is still running.
+        """
+        proc_re = re.compile(r"\b(processing|verifying|submitting|loading|please\s+wait)\b", re.I)
+        start = time.monotonic()
+        max_wait = 60.0
+        saw_processing = False
+        idle_after_proc = 0
+        notified_proc = False
+
+        while time.monotonic() - start < max_wait:
+            await asyncio.sleep(1.0)
             try:
                 body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
             except Exception:  # noqa: BLE001
                 body = ""
-            if CARD_SUCCESS_RE.search(body or ""):
-                # Wait briefly for the post-payment redirect (e.g. to "Get started...") before next step
-                for _ in range(8):
-                    await asyncio.sleep(0.6)
+            body = body or ""
+
+            # 1. Explicit success message
+            if CARD_SUCCESS_RE.search(body):
+                for _ in range(10):
+                    await asyncio.sleep(0.8)
                     if not await self._card_inputs_visible():
                         break
                 await br.settle(self.page)
                 return False
-            if CARD_ERROR_RE.search(body or ""):
-                return True
+
+            # 2. Card inputs disappeared -> moved to next page (success!)
             still_on_card = await self._card_inputs_visible()
             if not still_on_card:
                 cur_url = getattr(self.page, "url", "") or ""
                 if cur_url != before_url or await br.page_signature(self.page) != before_sig:
                     await br.settle(self.page)
                     return False
+
+            # 3. Explicit card error / declined modal -> genuine failure
+            if CARD_ERROR_RE.search(body):
+                return True
+
+            # 4. Still processing -> keep waiting patiently!
+            if proc_re.search(body):
+                saw_processing = True
+                idle_after_proc = 0
+                if not notified_proc and (time.monotonic() - start) >= 8.0:
+                    notified_proc = True
+                    await self.progress("⏳ Card is still processing — waiting for result…")
+                continue
+
+            # 5. Not processing anymore and still on card form
+            if saw_processing:
+                idle_after_proc += 1
+                if idle_after_proc >= 4:
+                    return True
+            elif (time.monotonic() - start) >= 15.0:
+                return True
+
         try:
             body = await self.page.inner_text("body", timeout=1500) if hasattr(self.page, "inner_text") else ""
             if CARD_SUCCESS_RE.search(body or ""):
@@ -1506,6 +1541,7 @@ class SignupJob:
                 parts += [text_part("Reference screenshot sent by the user (hint):"),
                           image_part(self.hint)]
 
+            await self.progress(f"🤖 Thinking (Step {step})…")
             decision = await self.think(self._system_prompt(), parts)
             actions = decision.get("actions")
             if not isinstance(actions, list):
