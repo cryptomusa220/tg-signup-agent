@@ -62,14 +62,14 @@ def mask_proxy(raw: str) -> str:
 async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> Browser:
     args = [
         "--disable-blink-features=AutomationControlled",
-        "--incognito",
         "--no-first-run",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
         "--disable-default-apps",
-        "--disk-cache-size=0",
         "--mute-audio",
+        # Prevent WebRTC from leaking the real local/Wi-Fi IP (works for both bot proxies and PC system VPN/proxy).
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
     if sys.platform.startswith("linux"):
         # Essential & much faster inside Termux proot-distro Ubuntu (ARM64)
@@ -81,15 +81,6 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
             "--disable-software-rasterizer",
             "--renderer-process-limit=2",
         ])
-    if proxy:
-        # Prevent WebRTC leaks outside the proxy.
-        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-        srv = str(proxy.get("server", ""))
-        proxy_host = urlsplit(srv).hostname
-        # Only add host-resolver-rules for SOCKS proxies (HTTP proxies already resolve DNS remotely,
-        # and Playwright's authenticated HTTP proxy forwarder uses 127.0.0.1).
-        if proxy_host and srv.lower().startswith("socks"):
-            args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1 , EXCLUDE {proxy_host}")
     kwargs = {
         "headless": headless,
         "args": args,
@@ -112,8 +103,6 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         "user_agent": USER_AGENT,
         "locale": "en-US",
         "reduced_motion": "reduce",
-        "service_workers": "block",
-        "permissions": [],
     }
     if timezone_id:
         ctx_kwargs["timezone_id"] = timezone_id

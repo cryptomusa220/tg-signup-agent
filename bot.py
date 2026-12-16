@@ -35,7 +35,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.0"
+VERSION = "4.1"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -1902,13 +1902,25 @@ async def run_job(app: Application, job: dict, su: dict):
             return
         if removed:
             await notify_removed(bot, [chat_id], removed, "dead or non-US before sign up")
+        direct_info = None
         if proxy:
             num = store.get("proxies").index(raw) + 1
             where = ", ".join(x for x in ((info or {}).get("city"), (info or {}).get("country")) if x)
             await progress(f"🌐 Using proxy {num}: IP {(info or {}).get('ip', '?')}" + (f" ({where})" if where else ""))
             used_proxy_raw = raw
         else:
-            await progress("🏠 Using direct connection (no proxy selected)")
+            try:
+                direct_info = await br.check_ip(app.bot_data["pw"], None, timeout_ms=8000)
+            except Exception:  # noqa: BLE001
+                direct_info = None
+            if direct_info and direct_info.get("ip"):
+                where = ", ".join(x for x in (direct_info.get("city"), direct_info.get("country")) if x)
+                await progress(
+                    f"🏠 Direct connection: IP {direct_info.get('ip')}"
+                    + (f" ({where})" if where else "")
+                )
+            else:
+                await progress("🏠 Using direct connection (no proxy selected)")
         s = store.load()
         async def send_status_photo(photo_bytes: bytes, caption: str):
             try:
@@ -1916,12 +1928,13 @@ async def run_job(app: Application, job: dict, su: dict):
             except Exception:  # noqa: BLE001
                 pass
 
+        tz_id = (info or {}).get("timezone") if proxy else (direct_info or {}).get("timezone")
         agent = SignupJob(
             app.bot_data["pw"], make_think(progress), ask, progress,
             url=su["url"], email=su["email"], data=su["data"], notes=" / ".join(su["notes"]),
             hint_image=su["hint"], proxy=proxy, headless=HEADLESS,
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
-            timezone_id=(info or {}).get("timezone") if proxy else None,
+            timezone_id=tz_id,
             notify_photo=send_status_photo,
             verify_method=s.get("verify_method", "id_photo"),
         )
