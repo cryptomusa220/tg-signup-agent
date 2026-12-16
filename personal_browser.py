@@ -32,6 +32,7 @@ PB_DIR = store.DATA_DIR / "personal_browser"
 PB_PROFILE_DIR = PB_DIR / "profile"
 PB_SETTINGS_FILE = PB_DIR / "pb_settings.json"
 PB_RECIPES_DIR = PB_DIR / "pb_recipes"
+PB_BRAIN_FILE = PB_DIR / "pb_brain.json"
 
 PB_DEFAULTS = {
     "gemini_api_key": "",
@@ -107,6 +108,107 @@ def effective_ai_config() -> tuple[str, str, str]:
     back_m = (ps.get("backup_model") or "").strip() or (ms.get("backup_model") or "").strip()
     return key, main_m, back_m
 
+
+
+
+# ---------------------------------------------------------------- self-learning AI Brain
+
+def pb_brain_load() -> list[dict]:
+    _ensure_pb_dirs()
+    with _pb_lock:
+        if not PB_BRAIN_FILE.exists():
+            return []
+        try:
+            data = json.loads(PB_BRAIN_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except json.JSONDecodeError:
+            return []
+
+
+def pb_brain_save(lessons: list[dict]) -> None:
+    _ensure_pb_dirs()
+    with _pb_lock:
+        tmp = PB_BRAIN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(lessons[-50:], ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(PB_BRAIN_FILE)
+
+
+def pb_brain_add(rule: str, site: str = "", source: str = "boss") -> list[dict]:
+    rule = (rule or "").strip()
+    if not rule:
+        return pb_brain_load()
+    lessons = pb_brain_load()
+    low = rule.lower()
+    if not any((x.get("rule") or "").strip().lower() == low for x in lessons):
+        lessons.append({
+            "rule": rule[:260],
+            "site": (site or "").strip()[:80],
+            "source": source,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M"),
+        })
+        pb_brain_save(lessons)
+    return lessons
+
+
+def pb_brain_clear() -> None:
+    pb_brain_save([])
+
+
+def pb_brain_prompt_block() -> str:
+    lessons = pb_brain_load()
+    if not lessons:
+        return ""
+    lines = ["LEARNED BRAIN MEMORY (APPLY THESE PERMANENT LESSONS FROM PAST TASKS & BOSS CORRECTIONS):"]
+    for i, item in enumerate(lessons[-25:], 1):
+        site_tag = f"[{item['site']}] " if item.get("site") else ""
+        lines.append(f"{i}. {site_tag}{item.get('rule', '')}")
+    return "\n".join(lines)
+
+
+async def pb_brain_reflect(
+    goal: str,
+    corrections: list[str],
+    history: list[str],
+    site: str = "",
+) -> list[str]:
+    """Use Gemini to synthesize reusable lessons from live Boss corrections & completed runs."""
+    if not corrections and len(history) < 3:
+        return []
+    api_key, main_m, back_m = effective_ai_config()
+    if not api_key or not main_m:
+        return []
+    sys_p = (
+        "You are updating a personal browser automation agent's long-term Brain memory.\n"
+        "Analyze the user's goal, any live corrections the Boss gave during the run, and the actions that succeeded.\n"
+        "Extract 1 to 3 short, reusable, general rules so the agent avoids the same mistake in future runs.\n"
+        "NEVER include passwords, OTP codes, or private email addresses in the rules.\n"
+        "Return ONLY valid JSON: {\"lessons\": [\"short actionable rule 1\", ...]}"
+    )
+    user_txt = (
+        f"SITE: {site}\n"
+        f"GOAL: {goal[:400]}\n\n"
+        f"LIVE BOSS CORRECTIONS:\n" + ("\n".join(f"- {c}" for c in corrections) or "(none)") + "\n\n"
+        f"RECENT ACTION HISTORY:\n" + "\n".join(history[-15:])
+    )
+    try:
+        res = await gemini.generate_json(api_key, main_m, sys_p, [gemini.text_part(user_txt)])
+    except Exception:  # noqa: BLE001
+        if back_m and back_m != main_m:
+            try:
+                res = await gemini.generate_json(api_key, back_m, sys_p, [gemini.text_part(user_txt)])
+            except Exception:  # noqa: BLE001
+                return []
+        else:
+            return []
+    raw = res.get("lessons") if isinstance(res, dict) else []
+    added: list[str] = []
+    if isinstance(raw, list):
+        for r in raw[:3]:
+            s = str(r).strip()
+            if s:
+                pb_brain_add(s, site=site, source="ai_reflection")
+                added.append(s)
+    return added
 
 # ---------------------------------------------------------------- personal recipes
 
@@ -859,7 +961,9 @@ Rules:
 - Use `ask` whenever you need ANY input from the Boss (email, password, 2FA/OTP code, captcha, or a decision). Set `"secret": true` for passwords or sensitive codes so Telegram deletes the reply automatically.
 - NEVER give up or invent passwords/codes/facts. If something is blocked, unclear, or shows an error, use `ask` to explain the exact problem and ask the Boss what to do.
 - When the Boss's request is complete (or you found the full answer they asked for), return `[{"action": "done", "value": "clear, complete answer/summary in the Boss's language"}]` so the bot shows the screenshot & answer to the Boss and asks if anything else is needed.
-- Execute at most 1-3 safe actions per turn; stop immediately after clicking Next/Sign in/Submit or calling `ask`.
+- You can batch up to 4-5 safe form actions per turn (e.g. filling multiple fields + clicking Submit) to work fast; stop immediately after clicking Next/Sign in/Submit or calling `ask`.
+- When typing into an input that already has text (or when Boss asks to clear/replace a field), use `type` — the browser automatically clears existing text (Ctrl+A + Backspace) before typing.
+- If an `URGENT LIVE CORRECTION FROM BOSS` appears, OBEY IT IMMEDIATELY as your #1 priority over any older plan or recipe.
 """
 
 
@@ -883,6 +987,7 @@ class PersonalBrowserJob:
         start_url: str = "",
         recipe: dict | None = None,
         headless: bool = True,
+        inbox: list[str] | None = None,
     ):
         self.pw = pw
         self.ask_boss = ask_boss
@@ -892,6 +997,8 @@ class PersonalBrowserJob:
         self.start_url = start_url.strip()
         self.recipe = recipe
         self.headless = headless
+        self.inbox: list[str] = inbox if inbox is not None else []
+        self.live_corrections: list[str] = []
         self.history: list[str] = []
         self.recorded_steps: list[dict] = []
         self.guide_images: list[bytes] = []
@@ -915,10 +1022,34 @@ class PersonalBrowserJob:
             raise
 
     async def _shot(self, page: Page) -> bytes | None:
+        global _cdp_session
         try:
-            return await page.screenshot(type="jpeg", quality=72, timeout=12000, animations="disabled")
+            if _cdp_session is None:
+                _cdp_session = await page.context.new_cdp_session(page)
+            res = await asyncio.wait_for(
+                _cdp_session.send(
+                    "Page.captureScreenshot",
+                    {"format": "jpeg", "quality": 55, "optimizeForSpeed": True},
+                ),
+                timeout=6.0,
+            )
+            return base64.b64decode(res["data"])
         except Exception:  # noqa: BLE001
-            return None
+            _cdp_session = None
+            try:
+                return await page.screenshot(type="jpeg", quality=60, timeout=10000, animations="disabled")
+            except Exception:  # noqa: BLE001
+                return None
+
+    def _drain_inbox(self) -> list[str]:
+        if not self.inbox:
+            return []
+        msgs = list(self.inbox)
+        self.inbox.clear()
+        for m in msgs:
+            self.live_corrections.append(m)
+            self.history.append(f"LIVE BOSS CORRECTION: {m}")
+        return msgs
 
     async def run(self) -> tuple[bool, str, list[dict]]:
         page = await ensure_page(self.pw, headless=self.headless)
@@ -974,11 +1105,21 @@ class PersonalBrowserJob:
 
             shot = await self._shot(page)
 
+            urgent_msgs = self._drain_inbox()
             prompt_lines = [
                 f"GOAL: {self.goal}",
                 f"CURRENT URL: {snap.get('url', page.url)}",
                 f"TITLE: {snap.get('title', '')}",
             ]
+            if urgent_msgs:
+                prompt_lines.insert(
+                    0,
+                    "⚡ URGENT LIVE CORRECTION FROM BOSS (EXECUTE THIS IMMEDIATELY OVER EVERYTHING ELSE):\n"
+                    + "\n".join(f"- {m}" for m in urgent_msgs),
+                )
+            brain_blk = pb_brain_prompt_block()
+            if brain_blk:
+                prompt_lines.append(brain_blk)
             if self.recipe:
                 if (self.recipe.get("instructions") or "").strip():
                     prompt_lines.append("RECIPE INSTRUCTIONS:\n" + self.recipe["instructions"].strip())
@@ -1021,7 +1162,7 @@ class PersonalBrowserJob:
             actions = decision.get("actions")
             if not isinstance(actions, list):
                 actions = [decision] if decision.get("action") else []
-            actions = [a for a in actions if isinstance(a, dict)][:3]
+            actions = [a for a in actions if isinstance(a, dict)][:5]
 
             if not actions:
                 extra = await self.ask_boss(
@@ -1034,6 +1175,9 @@ class PersonalBrowserJob:
 
             by_id = {e["id"]: e for e in elems}
             for act in actions:
+                if self.inbox:
+                    await self.progress('💬 Live message from Boss received — adjusting immediately…')
+                    break
                 action = str(act.get("action") or "").lower().strip()
                 val = str(act.get("value") or "")
                 desc = str(act.get("desc") or f"{action} {val}".strip())[:90]
@@ -1044,10 +1188,13 @@ class PersonalBrowserJob:
                         val or "I think the requested task is complete.",
                         final_shot,
                     )
-                    if mode == "done_save":
-                        return True, val or "Completed", self.recorded_steps
-                    if mode == "done_nosave":
-                        return False, val or "Completed", self.recorded_steps
+                    if mode in ("done_save", "done_nosave"):
+                        try:
+                            host = urlsplit(page.url).netloc or ""
+                            await pb_brain_reflect(self.goal, self.live_corrections, self.history, site=host)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return (mode == "done_save"), val or "Completed", self.recorded_steps
                     # Boss asked for more work — keep going in the exact same session!
                     self.history.append(f"Boss follow-up instruction: {extra}")
                     self.goal = f"{self.goal}\nFollow-up from Boss: {extra}"
@@ -1147,8 +1294,15 @@ class PersonalBrowserJob:
                 loc = page.locator(f'[data-agent-id="{eid}"]').first
                 await self.progress(f"▶️ {desc}")
                 try:
+                    if action == "type":
+                        try:
+                            await loc.click(timeout=5000)
+                            await page.keyboard.press("Control+A")
+                            await page.keyboard.press("Backspace")
+                        except Exception:  # noqa: BLE001
+                            pass
                     await br.do_action(page, action, loc, val)
-                    await br.settle(page, quick=(action == "type"))
+                    await br.settle(page, quick=True)
                     logged_val = "***" if el.get("type") == "password" else val[:60]
                     self.history.append(f"Done: {desc}" + (f" ({logged_val})" if action == "type" else ""))
                     self.recorded_steps.append({

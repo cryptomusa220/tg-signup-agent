@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.10"
+VERSION = "5.11"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -2718,13 +2718,13 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
         f"💾 Mode: <b>{'🔌 Real Chrome (' + esc(pb.pb_get('cdp_url')) + ')' if (pb.pb_get('cdp_url') or '').strip() else ('Persistent Profile (Saved)' if prof_ok else 'Persistent Profile (Fresh)')}</b>",
         f"🔑 API Key: <b>{key_txt}</b>",
         f"🤖 Models: <b>{esc(main_txt)}</b>" + (f" | 🛟 {esc(back_txt)}" if eff_back else ""),
-        f"📚 Recipes: <b>{recs_cnt}</b> | ⭐ Active: {act_txt}",
+        f"📚 Recipes: <b>{recs_cnt}</b> | 🧠 Brain: <b>{len(pb.pb_brain_load())} lessons</b> | ⭐ Active: {act_txt}",
     ]
     rows = [
         [B("➕ Add Gmail Account", callback_data="pb:add_gmail"), B("🍪 Import Cookies", callback_data="pb:cookies")],
         [B("💬 Run Command / Recipe", callback_data="pb:run")],
         [B("📺 Live View", callback_data="pb:live"), B("📸 Screenshot", callback_data="pb:shot")],
-        [B("📚 My Browser Recipes", callback_data="pb:rec:menu")],
+        [B("📚 My Browser Recipes", callback_data="pb:rec:menu"), B("🧠 AI Brain", callback_data="pb:brain")],
         [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
         [B("🔌 Real Chrome (PC)", callback_data="pb:cdp"), B("🗑 Reset Profile", callback_data="pb:reset_ask")],
         [B("◀️ Main Menu", callback_data="menu")],
@@ -2943,7 +2943,7 @@ async def launch_pb_job(
         return
 
     chat_id = update.effective_chat.id
-    pb_job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id, "ask_ids": []}
+    pb_job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id, "ask_ids": [], "inbox": []}
     pb_job["task"] = app.create_task(run_pb_job(app, pb_job, goal=goal, start_url=start_url, recipe=recipe))
     app.bot_data["pb_job"] = pb_job
 
@@ -2969,7 +2969,7 @@ async def run_pb_job(
     pb_job["live_note"] = live_note
     pb_job["msg"] = await bot.send_message(
         chat_id,
-        f"🖥️ <b>My Browser</b> — {esc(title)}{live_note}\nStarting persistent browser…",
+        f"🖥️ <b>My Browser (Live Chat Active)</b> — {esc(title)}{live_note}\n💬 <i>Type anytime to guide or correct me live until you tap Stop Task.</i>\nStarting persistent browser…",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_pb_job(),
     )
@@ -3042,6 +3042,7 @@ async def run_pb_job(
             start_url=start_url,
             recipe=recipe,
             headless=HEADLESS,
+            inbox=pb_job["inbox"],
         )
         should_save, summary, recorded = await runner.run()
         saved_note = ""
@@ -3358,6 +3359,41 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if 0 <= i < len(recs):
             pb.pb_delete_recipe(recs[i][0])
         await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:brain":
+        lessons = pb.pb_brain_load()
+        lines = [
+            "🧠 <b>My Browser — Self-Learning AI Brain</b>",
+            "<i>Automatically learns from your live corrections &amp; recipes and applies them in future runs.</i>",
+            "",
+        ]
+        if lessons:
+            for i, it in enumerate(lessons[-15:], 1):
+                st = f"[{esc(it['site'])}] " if it.get("site") else ""
+                lines.append(f"{i}. {st}{esc(it.get('rule', ''))}")
+        else:
+            lines.append("<i>No lessons learned yet. Guide the bot live or teach a rule below!</i>")
+        await reply(
+            update,
+            "\n".join(lines),
+            M([
+                [B("➕ Teach Brain a Rule", callback_data="pb:brain_add")],
+                [B("🗑 Clear Brain", callback_data="pb:brain_clear"), B("◀️ Back", callback_data="pb:menu")],
+            ]),
+            edit=True,
+        )
+    elif data == "pb:brain_add":
+        ud["await"] = "pb_brain_add"
+        await reply(
+            update,
+            "🧠 Send a permanent rule/tip you want My Browser to remember (Bengali or English).\n"
+            "<i>Example: Google Family Link-এ birth year ফিল্ড আগে ক্লিয়ার করে শুধু 2014 বসাবে।</i>",
+            M([[B("❌ Cancel", callback_data="pb:brain")]]),
+            kind="prompt",
+        )
+    elif data == "pb:brain_clear":
+        pb.pb_brain_clear()
+        await reply(update, "✅ AI Brain memory cleared.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
     elif data == "pb:cdp":
         cur_cdp = (pb.pb_get("cdp_url") or "").strip()
         ud["await"] = "pb_cdp"
@@ -3917,15 +3953,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 1) a running job is waiting for an answer (code, password...)
     pb_job = context.application.bot_data.get("pb_job")
-    if pb_job and pb_job.get("future") and not pb_job["future"].done() and is_admin(update):
-        if pb_job.get("secret"):
-            try:
-                await update.message.delete()
-            except BadRequest:
-                pass
-        pb_job["future"].set_result(("text", text.strip()))
-        await delete_now(update.get_bot(), update.effective_chat.id, pb_job.pop("ask_ids", []))
-        await reply(update, "✅ Received. Continuing in My Browser…", kind="temp")
+    if pb_job and pb_job.get("task") and not pb_job["task"].done() and is_admin(update):
+        if pb_job.get("future") and not pb_job["future"].done():
+            if pb_job.get("secret"):
+                try:
+                    await update.message.delete()
+                except BadRequest:
+                    pass
+            pb_job["future"].set_result(("text", text.strip()))
+            await delete_now(update.get_bot(), update.effective_chat.id, pb_job.pop("ask_ids", []))
+            await reply(update, "✅ Received. Continuing in My Browser…", kind="temp")
+            return
+        # Live mid-task steering! Never drop to Main Menu while My Browser session is active.
+        pb_job.setdefault("inbox", []).append(text.strip())
+        await reply(update, "🧠 Got it Boss! Applying your instruction right away…", kind="temp")
         return
 
     job = context.application.bot_data.get("job")
@@ -3960,6 +4001,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = None
         await reply(update, f"✅ My Browser {slot.replace('_', ' ')} saved: <code>{esc(text.strip())}</code>", kind="temp")
         await show_pb_model_menu(update, context, edit=False)
+    elif waiting == "pb_brain_add":
+        ud.pop("await", None)
+        pb.pb_brain_add(text.strip(), source="boss_manual")
+        await reply(update, "🧠 Saved to AI Brain! I will remember this on all future tasks.", kind="temp")
+        await show_pb_menu(update, context, edit=False)
     elif waiting == "pb_cdp":
         ud.pop("await", None)
         val = text.strip()
