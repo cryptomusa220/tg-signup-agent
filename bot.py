@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.6"
+VERSION = "5.7"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -4295,7 +4295,7 @@ async def _handle_pb_cookies_input(update: Update, context: ContextTypes.DEFAULT
             pass
         await reply(
             update,
-            f"❌ Cookie import failed: <code>{esc(str(e)[:250])}</code>\nMake sure it is valid Cookie-Editor JSON.",
+            f"❌ Cookie import failed: <code>{esc(str(e)[:250])}</code>\nMake sure it is valid Cookie-Editor JSON or raw cookie text (name=value; ...).",
             M([[B("🍪 Try Again", callback_data="pb:cookies")], [B("🖥️ My Browser", callback_data="pb:menu")]]),
         )
 

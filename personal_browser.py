@@ -349,55 +349,107 @@ async def take_screenshot(pw: Playwright, headless: bool = True) -> tuple[bytes 
     return shot, page.url
 
 
-def parse_cookie_json(raw_text: str) -> list[dict]:
-    """Parse Cookie-Editor / EditThisCookie / Playwright JSON cookies into Playwright format."""
+def parse_cookie_json(raw_text: str, default_domain: str = ".google.com") -> list[dict]:
+    """Parse Cookie-Editor JSON OR raw browser cookie header string (name=val; name2=val2)."""
     txt = (raw_text or "").strip()
     if txt.startswith("```"):
         txt = re.sub(r"^```[a-zA-Z]*\s*", "", txt)
         txt = re.sub(r"\s*```$", "", txt)
-    data = json.loads(txt)
-    if isinstance(data, dict) and isinstance(data.get("cookies"), list):
-        data = data["cookies"]
-    if not isinstance(data, list):
-        raise ValueError("Expected a JSON list of cookies")
-    ss_map = {
-        "strict": "Strict",
-        "lax": "Lax",
-        "none": "None",
-        "no_restriction": "None",
-        "unspecified": "Lax",
-    }
-    cleaned: list[dict] = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        value = str(item.get("value") if item.get("value") is not None else "")
-        domain = str(item.get("domain") or "").strip()
-        url = str(item.get("url") or "").strip()
-        if not name or (not domain and not url):
-            continue
-        c: dict = {"name": name, "value": value}
-        if domain:
-            c["domain"] = domain
-            c["path"] = str(item.get("path") or "/")
-        else:
-            c["url"] = url
-        if "secure" in item:
-            c["secure"] = bool(item["secure"])
-        if "httpOnly" in item:
-            c["httpOnly"] = bool(item["httpOnly"])
-        ss = str(item.get("sameSite") or "").strip().lower()
-        if ss in ss_map:
-            c["sameSite"] = ss_map[ss]
-            if c["sameSite"] == "None":
+
+    # 1) Try JSON format first (Cookie-Editor / EditThisCookie / Playwright)
+    if txt.startswith("[") or txt.startswith("{"):
+        data = json.loads(txt)
+        if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+            data = data["cookies"]
+        if not isinstance(data, list):
+            raise ValueError("Expected a JSON list of cookies")
+        ss_map = {
+            "strict": "Strict",
+            "lax": "Lax",
+            "none": "None",
+            "no_restriction": "None",
+            "unspecified": "Lax",
+        }
+        cleaned: list[dict] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            value = str(item.get("value") if item.get("value") is not None else "")
+            domain = str(item.get("domain") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if not name or (not domain and not url):
+                continue
+            c: dict = {"name": name, "value": value}
+            if name.startswith("__Host-"):
+                host = domain.lstrip(".") if domain else "mail.google.com"
+                c["url"] = url or f"https://{host}/"
                 c["secure"] = True
-        exp = item.get("expires", item.get("expirationDate"))
-        if isinstance(exp, (int, float)) and exp > 0:
-            c["expires"] = float(exp)
-        cleaned.append(c)
+            elif domain:
+                c["domain"] = domain
+                c["path"] = str(item.get("path") or "/")
+            else:
+                c["url"] = url
+            if "secure" in item:
+                c["secure"] = bool(item["secure"])
+            if name.startswith("__Secure-"):
+                c["secure"] = True
+            if "httpOnly" in item:
+                c["httpOnly"] = bool(item["httpOnly"])
+            ss = str(item.get("sameSite") or "").strip().lower()
+            if ss in ss_map:
+                c["sameSite"] = ss_map[ss]
+                if c["sameSite"] == "None":
+                    c["secure"] = True
+            exp = item.get("expires", item.get("expirationDate"))
+            if isinstance(exp, (int, float)) and exp > 0:
+                c["expires"] = float(exp)
+            cleaned.append(c)
+        if not cleaned:
+            raise ValueError("No valid cookies found in JSON")
+        return cleaned
+
+    # 2) Fallback: Raw cookie header string (e.g. from Via Browser: "SID=...; __Secure-1PSID=...;")
+    cleaned = []
+    seen = set()
+    # Optional domain hint if user pasted "Cookies for xyz.com\n..."
+    m_dom = re.search(r"Cookies\s+for\s+([a-zA-Z0-9.\-]+)", txt, re.I)
+    host_hint = m_dom.group(1).strip() if m_dom else ""
+    if m_dom:
+        txt = txt[m_dom.end():].strip()
+    dom = default_domain
+    if host_hint and not host_hint.endswith("google.com"):
+        dom = "." + host_hint.lstrip(".")
+
+    for part in txt.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name or not value or " " in name or "\n" in name or name in seen:
+            continue
+        seen.add(name)
+        if name.startswith("__Host-"):
+            target_host = host_hint or "mail.google.com"
+            cleaned.append({
+                "name": name,
+                "value": value,
+                "url": f"https://{target_host}/",
+                "secure": True,
+            })
+        else:
+            cleaned.append({
+                "name": name,
+                "value": value,
+                "domain": dom,
+                "path": "/",
+                "secure": True,
+                "sameSite": "Lax",
+            })
     if not cleaned:
-        raise ValueError("No valid cookies found in JSON")
+        raise ValueError("Could not parse cookies. Send Cookie-Editor JSON or raw cookie string (name=value; ...).")
     return cleaned
 
 
