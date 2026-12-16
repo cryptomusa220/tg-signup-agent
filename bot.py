@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.8"
+VERSION = "5.0"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -277,8 +277,13 @@ def allowed(update: Update) -> bool:
     if not user:
         return False
     if user.id in ALLOWED:
+        store.set_current_user(None)
         return True
-    return store.is_user_approved(user.id)
+    if store.is_user_approved(user.id):
+        store.set_current_user(user.id)
+        return True
+    store.set_current_user(None)
+    return False
 
 
 def _uid_of(update: Update) -> int | None:
@@ -360,7 +365,7 @@ async def deny(update: Update):
             "🚫 <b>Access Restricted</b>\n\n"
             "Your access to this bot has been restricted by the administrator.\n"
             "If you believe this is a mistake, please contact the owner below.\n\n"
-            f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a> (@{OWNER_USERNAME})"
+            f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a>"
         )
         if update.effective_chat:
             await update.effective_chat.send_message(
@@ -376,7 +381,7 @@ async def deny(update: Update):
         "🔒 <b>Access Approval Required</b>\n\n"
         "Welcome! This is a private bot. To use its features, you need permission from the owner.\n\n"
         "Your access request has been submitted for review. You will be notified automatically once approved.\n\n"
-        f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a> (@{OWNER_USERNAME})"
+        f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a>"
     )
     if update.effective_chat:
         await update.effective_chat.send_message(
@@ -441,7 +446,18 @@ def status_text() -> str:
     )
 
 
-def main_text() -> str:
+def main_text(uid: int | None = None) -> str:
+    if not _uid_is_admin(uid):
+        active_rec = store.get_active_recipe()
+        rec_line = f"\n📚 <b>Active Recipe:</b> <code>{esc(active_rec['domain'])}</code>" if active_rec else ""
+        return (
+            "🤖 <b>Automated Sign Up Assistant</b>\n\n"
+            "Smart AI-powered bot for fast automated website sign ups, account verification, "
+            "and reusable custom site recipes.\n\n"
+            f"👤 <b>Created by:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a>"
+            + rec_line
+            + "\n\nChoose an option below to get started."
+        )
     return "🏠 <b>Main Menu</b>\n\n" + status_text()
 
 
@@ -501,7 +517,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
     context.user_data["await"] = None
-    await reply(update, main_text(), kb_main(_uid_of(update)))
+    await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)))
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1144,20 +1160,153 @@ async def handle_proxy_text(update, context, text):
 async def show_recipe_menu(update, context, edit=True):
     recs = store.list_recipes()
     on = store.get("use_recipes")
-    lines = ["📚 <b>Recipes</b>",
-             "After a successful sign up, the steps are saved for that site. The next sign up on the "
-             "same site replays them without AI, and the AI takes over if a step no longer matches.", "",
-             f"Status: {'✅ Enabled' if on else '⛔ Disabled'}", ""]
+    active_dom = (store.get("active_recipe") or "").strip().lower()
+    lines = [
+        "📚 <b>Recipes</b>",
+        "Add custom step-by-step instructions &amp; marked screenshots for any site, or use auto-saved flows. "
+        "Select a recipe as <b>Active</b> so 🚀 New Sign Up starts on that site automatically.",
+        "",
+        f"Status: {'✅ Enabled' if on else '⛔ Disabled'}",
+        f"⭐ Active Recipe: <code>{esc(active_dom)}</code>" if active_dom else "⭐ Active Recipe: <i>None (asks site link)</i>",
+        "",
+    ]
     rows = []
     if recs:
         for i, (domain, n) in enumerate(recs):
-            lines.append(f"{i + 1}. {esc(domain)} ({esc(n)})")
-            rows.append([B(f"🗑 {i + 1}. {domain[:30]}", callback_data=f"rec:del:{i}")])
+            is_act = domain.lower() == active_dom
+            star = "⭐ " if is_act else ""
+            lines.append(f"{i + 1}. {star}<b>{esc(domain)}</b> ({esc(n)})")
+            rows.append([
+                B(f"{'✅ ' if is_act else '⭐ '}{i + 1}. {domain[:22]}", callback_data=f"rec:view:{i}"),
+                B("🗑", callback_data=f"rec:del:{i}"),
+            ])
     else:
-        lines.append("No recipes saved yet.")
+        lines.append("<i>No recipes saved yet. Tap ➕ Add Recipe to create one with AI.</i>")
+    rows.append([B("➕ Add Recipe", callback_data="rec:add")])
+    if active_dom:
+        rows.append([B("🚫 No Recipe (Clear Active)", callback_data="rec:clear_active")])
     rows.append([B("⛔ Disable Recipes" if on else "✅ Enable Recipes", callback_data="rec:toggle")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
+
+
+async def show_recipe_detail(update, context, idx: int, edit=True):
+    recs = store.list_recipes()
+    if idx < 0 or idx >= len(recs):
+        return await show_recipe_menu(update, context, edit=edit)
+    dom, summary = recs[idx]
+    rec = store.load_recipe(dom) or {}
+    active_dom = (store.get("active_recipe") or "").strip().lower()
+    is_act = dom.lower() == active_dom
+    lines = [
+        f"📚 <b>Recipe: {esc(dom)}</b>" + (" ⭐ <i>(Active)</i>" if is_act else ""),
+        f"🔗 Site: {esc(rec.get('start_url') or dom)}",
+        f"📊 Saved: {esc(summary)}",
+    ]
+    if (rec.get("instructions") or "").strip():
+        lines.append("")
+        lines.append("<b>📝 Instructions:</b>")
+        lines.append(esc(rec["instructions"][:900]))
+    if (rec.get("ai_plan") or "").strip():
+        lines.append("")
+        lines.append("<b>🤖 AI Plan:</b>")
+        lines.append(esc(rec["ai_plan"][:900]))
+    n_imgs = len(rec.get("guide_images") or [])
+    if n_imgs:
+        lines.append(f"\n📸 Marked screenshots attached: <b>{n_imgs}</b>")
+    rows = [
+        [B("🚫 Unselect Active" if is_act else "⭐ Set as Active Recipe", callback_data=f"rec:activate:{idx}")],
+        [B("🗑 Delete Recipe", callback_data=f"rec:del:{idx}")],
+        [B("◀️ Back to Recipes", callback_data="rec:menu")],
+    ]
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def analyze_recipe_with_ai(update, context):
+    ud = context.user_data
+    draft = ud.get("rec_draft")
+    if not draft or not draft.get("url"):
+        await reply(update, "Recipe draft expired. Please start again from 📚 Recipes.", kb_main(_uid_of(update)))
+        return
+    s = store.load()
+    api_key = s.get("gemini_api_key") or ""
+    model = s.get("main_model") or ""
+    url = draft["url"]
+    inst = draft.get("instructions", "")
+    photos: list[bytes] = draft.get("photos") or []
+
+    if not api_key or not model:
+        # Save directly if API key/model is not configured
+        dom = domain_of(url)
+        store.save_custom_recipe(dom, url, inst, guide_images_bytes=photos)
+        store.set("active_recipe", dom)
+        store.set("last_url", url)
+        ud.pop("rec_draft", None)
+        ud["await"] = None
+        await reply(update, f"✅ Recipe saved &amp; set active for <code>{esc(dom)}</code>.", kind="temp")
+        await show_recipe_menu(update, context, edit=False)
+        return
+
+    await reply(update, "🤖 Analyzing your recipe instructions &amp; screenshots with Gemini…", kind="temp")
+    sys_prompt = (
+        "You are an expert browser-automation recipe planner. The user is teaching a signup bot "
+        "how to sign up on a website using text instructions and optional marked screenshots "
+        "(where colored circles/arrows highlight buttons or fields). "
+        "Return ONLY valid JSON with two keys: "
+        '{"summary": "concise numbered step-by-step plan in clear English (max 8 lines)", '
+        '"questions": ["at most 2 short clarifying questions ONLY if critical steps are unclear, otherwise []"]}.'
+    )
+    parts = [
+        gemini.text_part(
+            f"Website URL: {url}\n\nUser instructions:\n{inst or '(none provided yet)'}"
+        )
+    ]
+    for i, pb in enumerate(photos[:4], 1):
+        parts.append(gemini.text_part(f"Marked reference screenshot #{i}:"))
+        parts.append(gemini.image_part(pb))
+
+    ai_summary = ""
+    questions: list[str] = []
+    try:
+        res = await gemini.generate_json(api_key, model, sys_prompt, parts)
+        ai_summary = str(res.get("summary") or "").strip()
+        raw_q = res.get("questions") or []
+        if isinstance(raw_q, list):
+            questions = [str(q).strip() for q in raw_q if str(q).strip()][:2]
+    except Exception:  # noqa: BLE001
+        ai_summary = ""
+        questions = []
+
+    draft["ai_plan"] = ai_summary
+    dom = domain_of(url)
+    lines = [f"🤖 <b>Recipe Review — {esc(dom)}</b>"]
+    if ai_summary:
+        lines.append("")
+        lines.append("<b>Understood Steps:</b>")
+        lines.append(esc(ai_summary[:1200]))
+    if photos:
+        lines.append(f"\n📸 Marked screenshots ready: <b>{len(photos)}</b>")
+    if questions:
+        lines.append("")
+        lines.append("<b>❓ Gemini has a quick question before saving:</b>")
+        for idx, q in enumerate(questions, 1):
+            lines.append(f"{idx}. {esc(q)}")
+        lines.append("")
+        lines.append("<i>Reply with your clarification, or tap Save Now to save as-is.</i>")
+        ud["await"] = "rec_clarify"
+    else:
+        lines.append("")
+        lines.append("✅ Everything looks clear! Tap below to save and set this recipe as Active.")
+        ud["await"] = "rec_clarify"
+    await reply(
+        update,
+        "\n".join(lines),
+        M([
+            [B("✅ Save & Set Active", callback_data="rec:save_now")],
+            [B("❌ Cancel", callback_data="rec:cancel")],
+        ]),
+        kind="prompt",
+    )
 
 
 # ---------------------------------------------------------------- saved accounts
@@ -1526,8 +1675,11 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
         else:
             context.user_data["await"] = "su_email"
             await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
-    elif s.get("auto_saved_details") and (s.get("last_url") or "").strip():
-        last_url = s["last_url"].strip()
+    elif s.get("auto_saved_details") and (
+        (store.get_active_recipe() or {}).get("start_url") or (s.get("last_url") or "").strip()
+    ):
+        act_rec = store.get_active_recipe() if s.get("use_recipes", True) else None
+        last_url = ((act_rec or {}).get("start_url") or s.get("last_url") or "").strip()
         context.user_data["su"]["url"] = last_url
         next_em, rem = store.pop_next_email() if s.get("use_backup_emails", True) else (None, -1)
         if next_em:
@@ -2303,7 +2455,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu":
         ud["await"] = None
-        await reply(update, main_text(), kb_main(_uid_of(update)), edit=True)
+        await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)), edit=True)
     elif data == "menu:account":
         ud["await"] = None
         await reply(update, "🧰 <b>Account &amp; Data</b>\nChoose a section below.", kb_account_menu(), edit=True)
@@ -2369,7 +2521,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_admin_menu(update, context, edit=True)
     elif data == "auto_details:toggle":
         store.set("auto_saved_details", not store.get("auto_saved_details"))
-        await reply(update, main_text(), kb_main(_uid_of(update)), edit=True)
+        await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)), edit=True)
     elif data == "su:change_url":
         if "su" not in ud:
             ud["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
@@ -2632,6 +2784,62 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_proxy_menu(update, context, edit=True)
 
     elif data == "rec:menu":
+        ud.pop("rec_draft", None)
+        ud["await"] = None
+        await show_recipe_menu(update, context)
+    elif data == "rec:add":
+        ud["rec_draft"] = {"url": "", "instructions": "", "ai_plan": "", "photos": []}
+        ud["await"] = "rec_url"
+        await reply(
+            update,
+            "➕ <b>Add New Recipe</b>\n\n🔗 Send the website link for this recipe (e.g. <code>https://example.com/signup</code>).",
+            M([[B("❌ Cancel", callback_data="rec:cancel")]]),
+            kind="prompt",
+        )
+    elif data == "rec:clear_active":
+        store.set("active_recipe", "")
+        store.set("last_url", "")
+        await show_recipe_menu(update, context)
+    elif data == "rec:analyze":
+        ud["await"] = None
+        await analyze_recipe_with_ai(update, context)
+    elif data == "rec:save_now":
+        draft = ud.pop("rec_draft", None)
+        ud["await"] = None
+        if draft and draft.get("url"):
+            dom = domain_of(draft["url"])
+            store.save_custom_recipe(
+                dom,
+                draft["url"],
+                draft.get("instructions", ""),
+                ai_plan=draft.get("ai_plan", ""),
+                guide_images_bytes=draft.get("photos") or [],
+            )
+            store.set("active_recipe", dom)
+            store.set("last_url", draft["url"])
+            await reply(update, f"✅ Recipe saved &amp; set as Active for <code>{esc(dom)}</code>!", kind="temp")
+        await show_recipe_menu(update, context, edit=False)
+    elif data == "rec:cancel":
+        ud.pop("rec_draft", None)
+        ud["await"] = None
+        await show_recipe_menu(update, context)
+    elif data.startswith("rec:view:"):
+        i = int(data.split(":")[2])
+        await show_recipe_detail(update, context, i)
+    elif data.startswith("rec:activate:"):
+        recs = store.list_recipes()
+        i = int(data.split(":")[2])
+        if 0 <= i < len(recs):
+            dom = recs[i][0]
+            cur = (store.get("active_recipe") or "").strip().lower()
+            if cur == dom.lower():
+                store.set("active_recipe", "")
+                store.set("last_url", "")
+            else:
+                store.set("active_recipe", dom)
+                rec = store.load_recipe(dom) or {}
+                if rec.get("start_url"):
+                    store.set("last_url", rec["start_url"])
         await show_recipe_menu(update, context)
     elif data == "rec:toggle":
         store.set("use_recipes", not store.get("use_recipes"))
@@ -2776,6 +2984,71 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_proxy_text(update, context, text)
     elif waiting == "guide":
         await handle_guide_text(update, context, text)
+    elif waiting == "rec_url":
+        url = normalize_url(text)
+        if not url:
+            await reply(update, "❌ That does not look like a valid link. Please send the website URL again, or tap Cancel.",
+                        M([[B("❌ Cancel", callback_data="rec:cancel")]]), kind="prompt")
+            return
+        ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})["url"] = url
+        ud["await"] = "rec_inst"
+        await reply(
+            update,
+            f"🔗 Site: <code>{esc(url)}</code>\n\n"
+            "📝 Now write the step-by-step instructions for signing up on this site\n"
+            "<i>(e.g., where to click, what fields to fill, how verification works).</i>",
+            M([[B("❌ Cancel", callback_data="rec:cancel")]]),
+            kind="prompt",
+        )
+    elif waiting == "rec_inst":
+        draft = ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft["instructions"] = text.strip()
+        ud["await"] = "rec_photos"
+        await reply(
+            update,
+            "📸 <b>Optional: Send Marked Screenshots</b>\n\n"
+            "You can send 1 or more screenshots with colored circles/marks showing where to click.\n"
+            "When ready (or to skip screenshots), tap <b>🤖 Analyze &amp; Review</b> below.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="rec:analyze")],
+                [B("❌ Cancel", callback_data="rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+    elif waiting == "rec_photos":
+        draft = ud.get("rec_draft")
+        if draft is not None:
+            draft["instructions"] = (draft.get("instructions", "") + "\n" + text.strip()).strip()
+        await reply(
+            update,
+            "📝 Extra note added. Send marked screenshots or tap <b>🤖 Analyze &amp; Review</b>.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="rec:analyze")],
+                [B("❌ Cancel", callback_data="rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+    elif waiting == "rec_clarify":
+        draft = ud.get("rec_draft")
+        if draft and draft.get("url"):
+            draft["instructions"] = (draft.get("instructions", "") + "\n\nClarification: " + text.strip()).strip()
+            dom = domain_of(draft["url"])
+            store.save_custom_recipe(
+                dom,
+                draft["url"],
+                draft["instructions"],
+                ai_plan=draft.get("ai_plan", ""),
+                guide_images_bytes=draft.get("photos") or [],
+            )
+            store.set("active_recipe", dom)
+            store.set("last_url", draft["url"])
+            ud.pop("rec_draft", None)
+            ud["await"] = None
+            await reply(update, f"✅ Clarification added! Recipe saved &amp; set as Active for <code>{esc(dom)}</code>.", kind="temp")
+            await show_recipe_menu(update, context, edit=False)
+        else:
+            ud["await"] = None
+            await show_recipe_menu(update, context, edit=False)
     elif waiting == "su_loop_count":
         raw_n = text.strip()
         if not raw_n.isdigit() or not (1 <= int(raw_n) <= 100):
@@ -2870,7 +3143,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if url:
             await start_signup_flow(update, context, url)
         else:
-            await reply(update, main_text(), kb_main(_uid_of(update)))
+            await reply(update, main_text(_uid_of(update)), kb_main(_uid_of(update)))
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2898,6 +3171,22 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if waiting and PROMPT_MSGS.get(update.effective_chat.id):
         await delete_now(update.get_bot(), update.effective_chat.id,
                          [PROMPT_MSGS.pop(update.effective_chat.id)])
+
+    # 1b) Adding one or more marked reference screenshots to a custom recipe
+    if waiting == "rec_photos":
+        draft = ud.setdefault("rec_draft", {"url": "", "instructions": "", "ai_plan": "", "photos": []})
+        draft.setdefault("photos", []).append(photo_bytes)
+        cnt = len(draft["photos"])
+        await reply(
+            update,
+            f"📸 Saved marked screenshot <b>#{cnt}</b>. Send more screenshots, or tap <b>🤖 Analyze &amp; Review</b>.",
+            M([
+                [B("🤖 Analyze & Review", callback_data="rec:analyze")],
+                [B("❌ Cancel", callback_data="rec:cancel")],
+            ]),
+            kind="prompt",
+        )
+        return
 
     # 2) Adding one or more backup ID photos from main menu (stays in add mode until Done)
     if waiting == "idphoto_add":

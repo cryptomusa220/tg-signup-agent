@@ -3,6 +3,7 @@
 Everything the bot needs to remember between restarts lives here:
 the Gemini API key, the chosen models, the proxy list and the saved recipes.
 """
+import contextvars
 import json
 import re
 import shutil
@@ -51,37 +52,112 @@ DEFAULTS = {
     "approved_users": {},     # str(uid) -> {"name", "username", "approved_at"}
     "pending_users": {},      # str(uid) -> {"name", "username", "requested_at"}
     "blocked_users": {},      # str(uid) -> {"name", "username", "blocked_at"}
+    "active_recipe": "",      # selected recipe domain (empty = none selected)
 }
 
+GLOBAL_KEYS = frozenset({
+    "gemini_api_key", "main_model", "backup_model",
+    "proxies", "active_proxy", "auto_switch", "require_proxy",
+    "dead_proxies", "proxy_cooldowns", "proxy_fail_counts",
+    "approved_users", "pending_users", "blocked_users",
+    "site_guides",
+})
+
+_CURRENT_USER: contextvars.ContextVar[int | None] = contextvars.ContextVar("tg_current_user", default=None)
 _lock = threading.Lock()
 
 
+def set_current_user(uid: int | None) -> None:
+    """Bind per-user storage scope (None = Admin/global data/, int = isolated data/users/<uid>/)."""
+    _CURRENT_USER.set(uid)
+
+
+def get_current_user() -> int | None:
+    return _CURRENT_USER.get()
+
+
+def _user_base_dir() -> Path:
+    uid = _CURRENT_USER.get()
+    if uid is None:
+        return DATA_DIR
+    return DATA_DIR / "users" / str(uid)
+
+
+def _user_settings_file() -> Path:
+    return _user_base_dir() / "user_settings.json"
+
+
+def _recipes_dir() -> Path:
+    return _user_base_dir() / "recipes"
+
+
+def _accounts_file() -> Path:
+    return _user_base_dir() / "accounts.json"
+
+
+def _emails_file() -> Path:
+    return _user_base_dir() / "backup_emails.json"
+
+
+def _id_photos_dir() -> Path:
+    return _user_base_dir() / "id_photos"
+
+
+def _legacy_id_photo_file() -> Path:
+    return _user_base_dir() / "id_photo.jpg"
+
+
 def _ensure_dirs():
-    for d in (DATA_DIR, RECIPES_DIR, SHOTS_DIR, ID_PHOTOS_DIR):
+    for d in (DATA_DIR, RECIPES_DIR, SHOTS_DIR, ID_PHOTOS_DIR, _user_base_dir(), _recipes_dir(), _id_photos_dir()):
         d.mkdir(parents=True, exist_ok=True)
+
+
+def _read_json_dict(path: Path) -> dict:
+    if path.exists():
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def load() -> dict:
     _ensure_dirs()
+    uid = _CURRENT_USER.get()
     with _lock:
-        if SETTINGS_FILE.exists():
-            try:
-                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                data = {}
-        else:
-            data = {}
+        gdata = _read_json_dict(SETTINGS_FILE)
+        udata = _read_json_dict(_user_settings_file()) if uid is not None else None
     merged = dict(DEFAULTS)
-    merged.update(data)
+    if uid is None:
+        merged.update(gdata)
+    else:
+        for k in GLOBAL_KEYS:
+            if k in gdata:
+                merged[k] = gdata[k]
+        for k, v in (udata or {}).items():
+            if k not in GLOBAL_KEYS:
+                merged[k] = v
     return merged
 
 
 def save(data: dict) -> None:
     _ensure_dirs()
+    uid = _CURRENT_USER.get()
     with _lock:
-        tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(SETTINGS_FILE)
+        if uid is None:
+            _write_json_atomic(SETTINGS_FILE, data)
+        else:
+            u_only = {k: v for k, v in data.items() if k not in GLOBAL_KEYS}
+            _write_json_atomic(_user_settings_file(), u_only)
 
 
 def get(key):
@@ -204,7 +280,7 @@ MAX_RECIPE_VARIANTS = 8
 
 def _domain_file(domain: str) -> Path:
     safe = re.sub(r"[^a-zA-Z0-9.\-]", "_", domain.lower())
-    return RECIPES_DIR / f"{safe}.json"
+    return _recipes_dir() / f"{safe}.json"
 
 
 def _steps_signature(steps: list[dict]) -> str:
@@ -225,6 +301,11 @@ def _extract_variants(r: dict | None) -> list[dict]:
     return []
 
 
+def _guide_images_dir(domain: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9.\-]", "_", domain.lower())
+    return _recipes_dir() / f"{safe}_guides"
+
+
 def load_recipe(domain: str):
     _ensure_dirs()
     f = _domain_file(domain)
@@ -235,10 +316,11 @@ def load_recipe(domain: str):
     except json.JSONDecodeError:
         return None
     variants = _extract_variants(r)
-    if not variants:
+    has_guide = bool((r.get("instructions") or "").strip() or (r.get("ai_plan") or "").strip() or (r.get("guide_images") or []))
+    if not variants and not has_guide:
         return None
     r["variants"] = variants
-    r["steps"] = variants[-1]["steps"]
+    r["steps"] = variants[-1]["steps"] if variants else []
     return r
 
 
@@ -249,8 +331,56 @@ def save_recipe(domain: str, recipe: dict) -> None:
     )
 
 
+def save_custom_recipe(
+    domain: str,
+    start_url: str,
+    instructions: str,
+    *,
+    ai_plan: str = "",
+    guide_images_bytes: list[bytes] | None = None,
+) -> dict:
+    """Save or update a user-written AI recipe (with optional marked reference screenshots)."""
+    _ensure_dirs()
+    existing = load_recipe(domain) or {"domain": domain}
+    gdir = _guide_images_dir(domain)
+    saved_imgs = list(existing.get("guide_images") or [])
+    if guide_images_bytes:
+        gdir.mkdir(parents=True, exist_ok=True)
+        for img_b in guide_images_bytes:
+            fname = f"shot_{int(time.time() * 1000)}_{len(saved_imgs) + 1}.jpg"
+            (gdir / fname).write_bytes(img_b)
+            saved_imgs.append(fname)
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    variants = _extract_variants(existing)
+    record = {
+        "domain": domain,
+        "start_url": start_url or existing.get("start_url", ""),
+        "saved_at": now_str,
+        "instructions": (instructions or "").strip(),
+        "ai_plan": (ai_plan or existing.get("ai_plan") or "").strip(),
+        "guide_images": saved_imgs[-8:],
+        "variants": variants,
+        "steps": variants[-1]["steps"] if variants else [],
+    }
+    save_recipe(domain, record)
+    return record
+
+
+def recipe_guide_image_paths(domain: str) -> list[str]:
+    r = load_recipe(domain)
+    if not r:
+        return []
+    gdir = _guide_images_dir(domain)
+    out = []
+    for fn in (r.get("guide_images") or []):
+        p = gdir / fn
+        if p.exists():
+            out.append(str(p))
+    return out
+
+
 def add_recipe_variant(domain: str, start_url: str, steps: list[dict], verify_method: str = "") -> tuple[int, bool]:
-    """Save a successful step sequence without erasing other working variants for this site."""
+    """Save a successful step sequence without erasing other working variants or custom guide instructions."""
     _ensure_dirs()
     if not steps:
         return 0, False
@@ -273,6 +403,9 @@ def add_recipe_variant(domain: str, start_url: str, steps: list[dict], verify_me
         "domain": domain,
         "start_url": start_url or existing.get("start_url", ""),
         "saved_at": now_str,
+        "instructions": existing.get("instructions", ""),
+        "ai_plan": existing.get("ai_plan", ""),
+        "guide_images": list(existing.get("guide_images") or []),
         "variants": kept,
         "steps": kept[-1]["steps"],
     }
@@ -283,27 +416,53 @@ def add_recipe_variant(domain: str, start_url: str, steps: list[dict], verify_me
 def list_recipes():
     _ensure_dirs()
     out = []
-    for f in sorted(RECIPES_DIR.glob("*.json")):
+    for f in sorted(_recipes_dir().glob("*.json")):
         try:
             r = json.loads(f.read_text(encoding="utf-8"))
             vs = _extract_variants(r)
-            if not vs:
+            has_inst = bool((r.get("instructions") or "").strip() or (r.get("ai_plan") or "").strip())
+            n_imgs = len(r.get("guide_images") or [])
+            if not vs and not has_inst and not n_imgs:
                 continue
-            counts = [len(v["steps"]) for v in vs]
-            step_txt = f"{min(counts)}–{max(counts)} steps" if min(counts) != max(counts) else f"{counts[0]} steps"
-            flow_txt = f"{len(vs)} flow" + ("s" if len(vs) != 1 else "")
-            out.append((r.get("domain", f.stem), f"{flow_txt}, {step_txt}"))
+            parts = []
+            if has_inst or n_imgs:
+                gtxt = "AI guide" + (f" ({n_imgs} img)" if n_imgs else "")
+                parts.append(gtxt)
+            if vs:
+                counts = [len(v["steps"]) for v in vs]
+                step_txt = f"{min(counts)}–{max(counts)} steps" if min(counts) != max(counts) else f"{counts[0]} steps"
+                flow_txt = f"{len(vs)} flow" + ("s" if len(vs) != 1 else "")
+                parts.append(f"{flow_txt}, {step_txt}")
+            out.append((r.get("domain", f.stem), " + ".join(parts)))
         except json.JSONDecodeError:
             continue
     return out
 
 
+def get_active_recipe() -> dict | None:
+    dom = (get("active_recipe") or "").strip()
+    if not dom:
+        return None
+    rec = load_recipe(dom)
+    if not rec:
+        set("active_recipe", "")
+        return None
+    return rec
+
+
 def delete_recipe(domain: str) -> bool:
     f = _domain_file(domain)
+    gdir = _guide_images_dir(domain)
+    deleted = False
     if f.exists():
         f.unlink()
-        return True
-    return False
+        deleted = True
+    if gdir.exists():
+        shutil.rmtree(gdir, ignore_errors=True)
+        deleted = True
+    if (get("active_recipe") or "").strip().lower() == domain.lower():
+        set("active_recipe", "")
+    return deleted
 
 
 # ---------------------------------------------------------------- site guides
@@ -341,20 +500,20 @@ def add_account(record: dict) -> None:
     _ensure_dirs()
     with _lock:
         items = []
-        if ACCOUNTS_FILE.exists():
+        if _accounts_file().exists():
             try:
-                items = json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+                items = json.loads(_accounts_file().read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 items = []
         items.append(record)
-        ACCOUNTS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        _accounts_file().write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def list_accounts() -> list[dict]:
-    if not ACCOUNTS_FILE.exists():
+    if not _accounts_file().exists():
         return []
     try:
-        return json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+        return json.loads(_accounts_file().read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return []
 
@@ -418,7 +577,7 @@ def id_photo_path(entry_or_id, data: dict | None = None) -> str | None:
     if isinstance(entry_or_id, dict):
         fname = entry_or_id.get("file") or ""
         if fname:
-            fp = ID_PHOTOS_DIR / fname
+            fp = _id_photos_dir() / fname
             if fp.exists() and fp.stat().st_size > 0:
                 return str(fp)
     pid = _photo_id(entry_or_id)
@@ -427,7 +586,7 @@ def id_photo_path(entry_or_id, data: dict | None = None) -> str | None:
     data = load() if data is None else data
     for item in (data.get("id_photos") or []):
         if isinstance(item, dict) and _photo_id(item) == pid:
-            fp = ID_PHOTOS_DIR / str(item.get("file") or "")
+            fp = _id_photos_dir() / str(item.get("file") or "")
             if fp.exists() and fp.stat().st_size > 0:
                 return str(fp)
     return None
@@ -442,15 +601,15 @@ def list_id_photos(data: dict | None = None) -> list[dict]:
     for item in (data.get("id_photos") or []):
         if not isinstance(item, dict) or not item.get("id") or not item.get("file"):
             continue
-        fp = ID_PHOTOS_DIR / str(item["file"])
+        fp = _id_photos_dir() / str(item["file"])
         if fp.exists() and fp.stat().st_size > 0:
             photos.append(dict(item))
     # Auto-migrate single legacy data/id_photo.jpg into the backup pool
-    if not photos and ID_PHOTO_FILE.exists() and ID_PHOTO_FILE.stat().st_size > 0:
+    if not photos and _legacy_id_photo_file().exists() and _legacy_id_photo_file().stat().st_size > 0:
         pid = f"p{int(time.time() * 1000)}"
         fname = f"{pid}.jpg"
-        dst = ID_PHOTOS_DIR / fname
-        dst.write_bytes(ID_PHOTO_FILE.read_bytes())
+        dst = _id_photos_dir() / fname
+        dst.write_bytes(_legacy_id_photo_file().read_bytes())
         entry = {"id": pid, "file": fname, "added_at": time.strftime("%Y-%m-%d %H:%M")}
         photos = [entry]
         if own_load:
@@ -467,7 +626,7 @@ def add_id_photo(photo_bytes: bytes) -> tuple[dict, int]:
     photos = list_id_photos(data)
     pid = f"p{int(time.time() * 1000)}_{len(photos) + 1}"
     fname = f"{pid}.jpg"
-    dst = ID_PHOTOS_DIR / fname
+    dst = _id_photos_dir() / fname
     with _lock:
         tmp = dst.with_suffix(".tmp")
         tmp.write_bytes(photo_bytes)
@@ -484,7 +643,7 @@ def add_id_photo(photo_bytes: bytes) -> tuple[dict, int]:
 def save_id_photo(photo_bytes: bytes) -> str:
     """Backward-compatible helper: adds photo to pool and returns its path."""
     entry, _ = add_id_photo(photo_bytes)
-    return str(ID_PHOTOS_DIR / entry["file"])
+    return str(_id_photos_dir() / entry["file"])
 
 
 def remove_id_photo(index: int) -> bool:
@@ -495,7 +654,7 @@ def remove_id_photo(index: int) -> bool:
         return False
     removed = photos.pop(index)
     pid = _photo_id(removed)
-    fp = ID_PHOTOS_DIR / str(removed.get("file") or "")
+    fp = _id_photos_dir() / str(removed.get("file") or "")
     try:
         if fp.exists():
             fp.unlink()
@@ -613,8 +772,8 @@ def has_id_photo() -> bool:
 def delete_id_photo() -> bool:
     """Delete legacy single ID photo if present."""
     with _lock:
-        if ID_PHOTO_FILE.exists():
-            ID_PHOTO_FILE.unlink()
+        if _legacy_id_photo_file().exists():
+            _legacy_id_photo_file().unlink()
             return True
     return False
 
@@ -807,9 +966,9 @@ def extract_emails(text: str) -> list[str]:
 def load_emails() -> list[dict]:
     _ensure_dirs()
     with _lock:
-        if EMAILS_FILE.exists():
+        if _emails_file().exists():
             try:
-                raw = json.loads(EMAILS_FILE.read_text(encoding="utf-8"))
+                raw = json.loads(_emails_file().read_text(encoding="utf-8"))
                 if isinstance(raw, list):
                     return [x for x in raw if isinstance(x, dict) and x.get("email")]
             except json.JSONDecodeError:
@@ -820,9 +979,9 @@ def load_emails() -> list[dict]:
 def save_emails(items: list[dict]) -> None:
     _ensure_dirs()
     with _lock:
-        tmp = EMAILS_FILE.with_suffix(".tmp")
+        tmp = _emails_file().with_suffix(".tmp")
         tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(EMAILS_FILE)
+        tmp.replace(_emails_file())
 
 
 def add_emails(emails: list[str]) -> tuple[int, int]:

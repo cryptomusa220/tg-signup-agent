@@ -263,6 +263,24 @@ class SignupJob:
         self._tried_id_photo_ids: set[str] = set()
         self._id_attempts: int = 0
         self._tried_card_keys: set[str] = set()
+        self.recipe_guide_images: list[bytes] = []
+        if self.use_recipes:
+            rec_init = store.load_recipe(domain_of(url))
+            if rec_init:
+                extra_inst = []
+                if (rec_init.get("instructions") or "").strip():
+                    extra_inst.append("USER RECIPE INSTRUCTIONS:\n" + rec_init["instructions"].strip())
+                if (rec_init.get("ai_plan") or "").strip():
+                    extra_inst.append("RECIPE PLAN:\n" + rec_init["ai_plan"].strip())
+                if extra_inst:
+                    joined = "\n\n".join(extra_inst)
+                    self.notes = (self.notes + "\n\n" + joined).strip() if self.notes else joined
+                for p in store.recipe_guide_image_paths(domain_of(url))[:4]:
+                    try:
+                        with open(p, "rb") as imgf:
+                            self.recipe_guide_images.append(imgf.read())
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _system_prompt(self) -> str:
         if self.verify_method == "card":
@@ -1540,6 +1558,15 @@ class SignupJob:
             if self.hint and step <= 3:
                 parts += [text_part("Reference screenshot sent by the user (hint):"),
                           image_part(self.hint)]
+            if self.recipe_guide_images and step <= 8:
+                for gi_idx, gi_bytes in enumerate(self.recipe_guide_images, 1):
+                    parts += [
+                        text_part(
+                            f"Marked recipe reference screenshot #{gi_idx} "
+                            "(colored circles/marks show where to click or fill):"
+                        ),
+                        image_part(gi_bytes),
+                    ]
 
             await self.progress(f"🤖 Thinking (Step {step})…")
             decision = await self.think(self._system_prompt(), parts)
@@ -1697,7 +1724,7 @@ class SignupJob:
 
             used_recipe = False
             recipe = store.load_recipe(domain_of(self.url)) if self.use_recipes else None
-            if recipe:
+            if recipe and recipe.get("variants"):
                 used_recipe = True
                 try:
                     replayed_ok = await self._replay(recipe)
