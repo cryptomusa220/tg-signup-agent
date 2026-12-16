@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.3"
+VERSION = "4.5"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -1296,7 +1296,7 @@ async def _handle_emails_input(update, context, raw_text: str, mode: str):
 
 # ---------------------------------------------------------------- sign up flow
 
-async def start_signup_flow(update, context, url: str | None = None):
+async def start_signup_flow(update, context, url: str | None = None, loop_count: int | None = None):
     job = context.application.bot_data.get("job")
     if job and not job["task"].done():
         await reply(update, "⏳ A sign up is already running. Please wait for it to finish, or /cancel", kind="temp")
@@ -1306,7 +1306,47 @@ async def start_signup_flow(update, context, url: str | None = None):
         await reply(update, "⚠️ Please set your Gemini API key and main model first.",
                     M([[B("🔑 API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")]]))
         return
-    context.user_data["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
+    if loop_count is None:
+        context.user_data["su_pending_url"] = url
+        context.user_data["await"] = "su_loop_count"
+        unused_cnt = store.unused_email_count() if s.get("use_backup_emails", True) else 0
+        extra = (
+            f"\n📧 Unused backup emails available: <b>{unused_cnt}</b>"
+            if s.get("use_backup_emails", True)
+            else "\n<i>Note: Backup Emails is Off (for >1 runs, turn Backup Emails On).</i>"
+        )
+        await reply(
+            update,
+            "🔁 <b>How many times should New Sign Up run?</b>\n\n"
+            "Tap a number below or type any count (e.g. <code>20</code>).\n"
+            "<i>Each run finishes (completed or error), closes the browser, and automatically starts the next with a new email.</i>"
+            + extra,
+            M([
+                [B("1️⃣ 1 Time", callback_data="su:loop:1"), B("5️⃣ 5 Times", callback_data="su:loop:5")],
+                [B("🔟 10 Times", callback_data="su:loop:10"), B("🔁 20 Times", callback_data="su:loop:20")],
+                [B("❌ Cancel", callback_data="su:cancel")],
+            ]),
+            kind="prompt",
+        )
+        return
+    loop_count = max(1, min(int(loop_count), 100))
+    if loop_count > 1 and not s.get("use_backup_emails", True):
+        context.user_data["su_pending_url"] = url
+        context.user_data["su_pending_loop"] = loop_count
+        await reply(
+            update,
+            f"⚠️ <b>Backup Emails is Off</b>\n\nTo run <b>{loop_count} times</b> automatically, Backup Emails must be <b>On</b>.",
+            M([
+                [B("🔄 Turn On Backup Emails & Continue", callback_data="su:loop_enable_emails")],
+                [B("1️⃣ Run 1 Time Instead", callback_data="su:loop:1")],
+                [B("❌ Cancel", callback_data="su:cancel")],
+            ]),
+            kind="prompt",
+        )
+        return
+    context.user_data.pop("su_pending_url", None)
+    context.user_data.pop("su_pending_loop", None)
+    context.user_data["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None, "loop_total": loop_count}
     if url:
         store.set("last_url", url)
         context.user_data["su"]["url"] = url
@@ -1828,24 +1868,100 @@ async def launch_job(update, context):
         return
     app = context.application
     chat_id = update.effective_chat.id
+    loop_total = max(1, int(su.get("loop_total") or 1))
     job = {"future": None, "secret": False, "log": [], "msg": None, "chat_id": chat_id, "email": su["email"]}
-    job["task"] = app.create_task(run_job(app, job, su))
+    if loop_total <= 1:
+        job["task"] = app.create_task(run_job(app, job, su))
+    else:
+        job["task"] = app.create_task(run_loop_jobs(app, chat_id, su, loop_total))
     app.bot_data["job"] = job
 
 
-async def run_job(app: Application, job: dict, su: dict):
+async def run_loop_jobs(app: Application, chat_id: int, first_su: dict, loop_total: int):
+    bot = app.bot
+    ok_count = 0
+    fail_count = 0
+    done_count = 0
+    stop_reason = ""
+    template_data = dict(first_su.get("data") or {})
+    template_notes = list(first_su.get("notes") or [])
+    template_hint = first_su.get("hint")
+    template_url = first_su["url"]
+    cur_su = first_su
+
+    try:
+        for run_idx in range(1, loop_total + 1):
+            if run_idx > 1:
+                await asyncio.sleep(2.5)
+                s_next = store.load()
+                if not s_next.get("use_backup_emails", True):
+                    stop_reason = "Backup Emails was turned Off."
+                    break
+                next_em, rem = store.pop_next_email()
+                if not next_em:
+                    stop_reason = "No unused backup emails left."
+                    break
+                await maybe_alert_low_emails(bot, chat_id, rem)
+                s_next = store.load()
+                d_next = dict(template_data)
+                if s_next.get("auto_saved_details"):
+                    _fill_auto_saved_data(d_next, s_next)
+                cur_su = {
+                    "url": template_url,
+                    "email": next_em,
+                    "from_pool": True,
+                    "notes": list(template_notes),
+                    "data": d_next,
+                    "hint": template_hint,
+                    "loop_total": loop_total,
+                }
+
+            cur_job = {
+                "task": asyncio.current_task(),
+                "future": None,
+                "secret": False,
+                "log": [],
+                "msg": None,
+                "chat_id": chat_id,
+                "email": cur_su["email"],
+            }
+            app.bot_data["job"] = cur_job
+            outcome = await run_job(app, cur_job, cur_su, run_index=run_idx, run_total=loop_total)
+            done_count += 1
+            if outcome == "ok":
+                ok_count += 1
+            else:
+                fail_count += 1
+            if outcome == "stop_loop":
+                stop_reason = "Stopped because no working proxy/connection was available."
+                break
+    except asyncio.CancelledError:
+        raise
+
+    summary = (
+        f"🏁 <b>Loop Sign Up Finished</b>\n"
+        f"📊 Runs: <b>{done_count}/{loop_total}</b>\n"
+        f"✅ Completed: <b>{ok_count}</b> | ❌ Failed/Error: <b>{fail_count}</b>"
+    )
+    if stop_reason:
+        summary += f"\nℹ️ {esc(stop_reason)}"
+    await bot.send_message(chat_id, summary, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+
+
+async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, run_total: int = 1) -> str:
     bot = app.bot
     chat_id = job["chat_id"]
     domain = domain_of(su["url"])
+    run_tag = f" ({run_index}/{run_total})" if run_total > 1 else ""
     await clear_screen(bot, chat_id)
     job["msg"] = await bot.send_message(
-        chat_id, f"🚀 Starting sign up on {esc(domain)}…\n📧 <code>{esc(su['email'])}</code>",
+        chat_id, f"🚀 Starting sign up{run_tag} on {esc(domain)}…\n📧 <code>{esc(su['email'])}</code>",
         parse_mode=ParseMode.HTML, reply_markup=kb_job()
     )
 
     async def progress(text: str):
         job["log"] = (job["log"] + [text])[-8:]
-        body = f"🚀 <b>{esc(domain)}</b>\n\n" + "\n".join(esc(x) for x in job["log"])
+        body = f"🚀 <b>{esc(domain)}{esc(run_tag)}</b>\n\n" + "\n".join(esc(x) for x in job["log"])
         try:
             await job["msg"].edit_text(body, parse_mode=ParseMode.HTML, reply_markup=kb_job())
         except BadRequest:
@@ -1901,7 +2017,7 @@ async def run_job(app: Application, job: dict, su: dict):
         except RuntimeError as e:
             await bot.send_message(chat_id, f"❌ {esc(e)}", parse_mode=ParseMode.HTML,
                                    reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
-            return
+            return "stop_loop"
         if removed:
             await notify_removed(bot, [chat_id], removed, "dead or non-US before sign up")
         direct_info = None
@@ -1970,7 +2086,7 @@ async def run_job(app: Application, job: dict, su: dict):
                 "dob": d.get("dob", ""),
                 "created_at": time.strftime("%Y-%m-%d %H:%M"),
             })
-        head = "✅ <b>Sign Up Completed</b>" if result.ok else "❌ <b>Sign Up Not Completed</b>"
+        head = f"✅ <b>Sign Up Completed{esc(run_tag)}</b>" if result.ok else f"❌ <b>Sign Up Not Completed{esc(run_tag)}</b>"
         caption = (f"{head}\n🔗 {esc(domain)}\n📧 {esc(su['email'])}\n💬 {esc(result.message)}"
                    + proxy_note
                    + ("\n📚 Recipe saved. The next sign up on this site will be faster." if result.recipe_saved else "")
@@ -1981,13 +2097,15 @@ async def run_job(app: Application, job: dict, su: dict):
                                  parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return "ok" if result.ok else "fail"
     except asyncio.CancelledError:
         await bot.send_message(chat_id, "⛔ Sign up cancelled. The browser has been closed.", reply_markup=kb_main())
         raise
     except Exception as e:  # noqa: BLE001
         log.exception("job failed")
-        await bot.send_message(chat_id, f"❌ Error: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
+        await bot.send_message(chat_id, f"❌ Error{esc(run_tag)}: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
                                reply_markup=kb_main())
+        return "fail"
     finally:
         if su.get("from_pool") and not locals().get("email_marked"):
             store.mark_email_result(su["email"], completed=False)
@@ -2315,6 +2433,17 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "su:new":
         await start_signup_flow(update, context)
+    elif data.startswith("su:loop:"):
+        cnt = int(data.rsplit(":", 1)[-1])
+        pending_url = ud.pop("su_pending_url", None)
+        ud["await"] = None
+        await start_signup_flow(update, context, url=pending_url, loop_count=cnt)
+    elif data == "su:loop_enable_emails":
+        store.set("use_backup_emails", True)
+        pending_url = ud.pop("su_pending_url", None)
+        cnt = int(ud.pop("su_pending_loop", 1) or 1)
+        ud["await"] = None
+        await start_signup_flow(update, context, url=pending_url, loop_count=cnt)
     elif data in ("su:profile_last", "su:profile_skip"):
         if "su" not in ud:
             await reply(update, "This sign up has expired. Please start again.", kb_main())
@@ -2414,6 +2543,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_proxy_text(update, context, text)
     elif waiting == "guide":
         await handle_guide_text(update, context, text)
+    elif waiting == "su_loop_count":
+        raw_n = text.strip()
+        if not raw_n.isdigit() or not (1 <= int(raw_n) <= 100):
+            await reply(update, "❌ Please send a number between <b>1</b> and <b>100</b> (e.g. <code>20</code>), or /cancel",
+                        kind="prompt")
+            return
+        pending_url = ud.pop("su_pending_url", None)
+        ud["await"] = None
+        await start_signup_flow(update, context, url=pending_url, loop_count=int(raw_n))
     elif waiting == "su_url":
         url = normalize_url(text)
         if not url:
