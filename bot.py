@@ -36,7 +36,10 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "4.7"
+VERSION = "4.8"
+OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
+OWNER_USERNAME = "tmmusa73"
+OWNER_URL = "https://t.me/tmmusa73"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -113,20 +116,53 @@ def verify_method_active() -> str:
     return vm if vm in ("id_photo", "card") else "id_photo"
 
 
-def kb_main():
+def _uid_is_admin(uid: int | None) -> bool:
+    if uid is None:
+        return True
+    return uid in ALLOWED
+
+
+def kb_main(uid: int | None = None):
     auto_d = store.get("auto_saved_details")
     vm = verify_method_active()
     vm_label = "🪪 ID Photo" if vm == "id_photo" else "💳 Virtual Card"
+    if not _uid_is_admin(uid):
+        return M([
+            [B("🚀 New Sign Up", callback_data="su:new")],
+            [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle"),
+             B(f"🛡 Verify: {vm_label}", callback_data="verify:menu")],
+            [B("📧 Backup Emails", callback_data="email:menu"), B("📬 Auto Gmail OTP", callback_data="gmailotp:menu")],
+            [B("📁 Saved Accounts", callback_data="acc:menu"), B("📚 Recipes", callback_data="rec:menu")],
+        ])
+    pending, _, _ = store.get_access_lists()
+    admin_label = f"👑 Admin Panel ({len(pending)} pending)" if pending else "👑 Admin Panel"
     return M([
         [B("🚀 New Sign Up", callback_data="su:new")],
-        [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
-        [B(f"🛡 Verify: {vm_label}", callback_data="verify:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
-        [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
-        [B("📬 Auto Gmail OTP", callback_data="gmailotp:menu"), B("📧 Backup Emails", callback_data="email:menu")],
-        [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
-        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
+        [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle"),
+         B("🌐 Proxy / IP", callback_data="proxy:menu")],
+        [B("🧰 Account & Data", callback_data="menu:account"), B("⚙️ AI & System", callback_data="menu:system")],
         [B("🔄 Restart Bot", callback_data="sys:restart"), B("🧨 Factory Reset", callback_data="sys:reset")],
+        [B(admin_label, callback_data="admin:menu")],
+    ])
+
+
+def kb_account_menu():
+    vm = verify_method_active()
+    vm_label = "🪪 ID Photo" if vm == "id_photo" else "💳 Virtual Card"
+    return M([
+        [B(f"🛡 Verify: {vm_label}", callback_data="verify:menu")],
+        [B("📧 Backup Emails", callback_data="email:menu"), B("📬 Auto Gmail OTP", callback_data="gmailotp:menu")],
+        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📝 Site Guides", callback_data="guide:menu")],
+        [B("◀️ Main Menu", callback_data="menu")],
+    ])
+
+
+def kb_system_menu():
+    return M([
+        [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
+        [B("📚 Recipes", callback_data="rec:menu"), B("📊 Status", callback_data="status")],
         [B("❓ Help", callback_data="help")],
+        [B("◀️ Main Menu", callback_data="menu")],
     ])
 
 
@@ -231,23 +267,140 @@ async def reply(update: Update, text: str, kb=None, edit: bool = False, kind: st
     return msg
 
 
-def allowed(update: Update) -> bool:
+def is_admin(update: Update) -> bool:
     user = update.effective_user
     return bool(user and user.id in ALLOWED)
 
 
+def allowed(update: Update) -> bool:
+    user = update.effective_user
+    if not user:
+        return False
+    if user.id in ALLOWED:
+        return True
+    return store.is_user_approved(user.id)
+
+
+def _uid_of(update: Update) -> int | None:
+    return update.effective_user.id if update.effective_user else None
+
+
+def _fmt_user_line(uid: str, info: dict) -> str:
+    name = esc(info.get("name") or "Unknown")
+    uname = (info.get("username") or "").lstrip("@").strip()
+    u_txt = f"@{esc(uname)}" if uname else "No username"
+    return f"<b>{name}</b> ({u_txt}) — <code>{esc(uid)}</code>"
+
+
+async def show_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
+    pending, approved, blocked = store.get_access_lists()
+    lines = [
+        "👑 <b>Admin Panel — User Access</b>",
+        "",
+        f"⏳ Pending Requests: <b>{len(pending)}</b>",
+        f"✅ Approved Users: <b>{len(approved)}</b>",
+        f"🚫 Blocked Users: <b>{len(blocked)}</b>",
+    ]
+    rows = []
+
+    if pending:
+        lines.append("")
+        lines.append("<b>⏳ Pending Requests:</b>")
+        for idx, (uid, info) in enumerate(list(pending.items())[:15], 1):
+            lines.append(f"{idx}. {_fmt_user_line(uid, info)}")
+            short = (info.get("name") or uid)[:14]
+            rows.append([
+                B(f"✅ Approve {short}", callback_data=f"admin:approve:{uid}"),
+                B("❌ Decline", callback_data=f"admin:decline:{uid}"),
+            ])
+
+    if approved:
+        lines.append("")
+        lines.append("<b>✅ Approved Users:</b>")
+        for idx, (uid, info) in enumerate(list(approved.items())[:15], 1):
+            lines.append(f"{idx}. {_fmt_user_line(uid, info)}")
+            short = (info.get("name") or uid)[:16]
+            rows.append([B(f"🚫 Block {short}", callback_data=f"admin:block:{uid}")])
+
+    if blocked:
+        lines.append("")
+        lines.append("<b>🚫 Blocked Users:</b>")
+        for idx, (uid, info) in enumerate(list(blocked.items())[:15], 1):
+            lines.append(f"{idx}. {_fmt_user_line(uid, info)}")
+            short = (info.get("name") or uid)[:14]
+            rows.append([
+                B(f"🔓 Unblock {short}", callback_data=f"admin:unblock:{uid}"),
+                B("🗑 Remove", callback_data=f"admin:delblock:{uid}"),
+            ])
+
+    if not pending and not approved and not blocked:
+        lines.append("")
+        lines.append("<i>No user requests yet. When someone starts the bot, their request will appear here.</i>")
+
+    rows.append([B("🔄 Refresh", callback_data="admin:menu"), B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
 async def deny(update: Update):
-    uid = update.effective_user.id if update.effective_user else "?"
-    if not ALLOWED:
-        text = (f"⚙️ <b>Setup required</b>\nYour Telegram ID: <code>{uid}</code>\n\n"
-                f"Add this line to the <b>.env</b> file in the bot folder:\n"
-                f"<code>ALLOWED_USER_IDS={uid}</code>\nThen restart the bot.")
-    else:
-        text = f"⛔ You are not authorized to use this bot.\nYour ID: <code>{uid}</code>"
+    user = update.effective_user
+    uid = user.id if user else None
     if update.callback_query:
         await update.callback_query.answer()
+    if not ALLOWED:
+        text = (f"⚙️ <b>Setup required</b>\nYour Telegram ID: <code>{uid or '?'}</code>\n\n"
+                f"Add this line to the <b>.env</b> file in the bot folder:\n"
+                f"<code>ALLOWED_USER_IDS={uid or '?'}</code>\nThen restart the bot.")
+        if update.effective_chat:
+            await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML)
+        return
+
+    owner_btn = M([[B(f"💬 Contact {OWNER_NAME}", url=OWNER_URL)]])
+    if uid is not None and store.is_user_blocked(uid):
+        text = (
+            "🚫 <b>Access Restricted</b>\n\n"
+            "Your access to this bot has been restricted by the administrator.\n"
+            "If you believe this is a mistake, please contact the owner below.\n\n"
+            f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a> (@{OWNER_USERNAME})"
+        )
+        if update.effective_chat:
+            await update.effective_chat.send_message(
+                text, parse_mode=ParseMode.HTML, reply_markup=owner_btn, disable_web_page_preview=True
+            )
+        return
+
+    full_name = (user.full_name if user else "") or "Unknown"
+    uname = (user.username if user else "") or ""
+    is_new = store.add_pending_user(uid, full_name, uname) if uid is not None else False
+
+    text = (
+        "🔒 <b>Access Approval Required</b>\n\n"
+        "Welcome! This is a private bot. To use its features, you need permission from the owner.\n\n"
+        "Your access request has been submitted for review. You will be notified automatically once approved.\n\n"
+        f"👤 <b>Owner:</b> <a href=\"{OWNER_URL}\">{esc(OWNER_NAME)}</a> (@{OWNER_USERNAME})"
+    )
     if update.effective_chat:
-        await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML)
+        await update.effective_chat.send_message(
+            text, parse_mode=ParseMode.HTML, reply_markup=owner_btn, disable_web_page_preview=True
+        )
+
+    if is_new and uid is not None:
+        u_line = f"@{esc(uname)}" if uname else "No username"
+        admin_msg = (
+            "🔔 <b>New Access Request</b>\n\n"
+            f"👤 <b>Name:</b> {esc(full_name)}\n"
+            f"🔗 <b>Username:</b> {u_line}\n"
+            f"🆔 <b>User ID:</b> <code>{uid}</code>"
+        )
+        admin_kb = M([
+            [B("✅ Approve", callback_data=f"admin:approve:{uid}"), B("❌ Decline", callback_data=f"admin:decline:{uid}")],
+            [B("👑 Open Admin Panel", callback_data="admin:menu")],
+        ])
+        bot = update.get_bot()
+        for aid in ALLOWED:
+            try:
+                await bot.send_message(aid, admin_msg, parse_mode=ParseMode.HTML, reply_markup=admin_kb)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def device_label() -> str:
@@ -348,7 +501,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
     context.user_data["await"] = None
-    await reply(update, main_text(), kb_main())
+    await reply(update, main_text(), kb_main(_uid_of(update)))
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -359,6 +512,9 @@ async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
+    if not is_admin(update):
+        await reply(update, "⛔ Admin access only.", kind="temp")
+        return
     await reply(update, status_text(), kb_back())
 
 
@@ -372,7 +528,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         job["task"].cancel()
         await reply(update, "⛔ Cancelling the running sign up…", kind="temp")
     else:
-        await reply(update, "Cancelled.", kb_main())
+        await reply(update, "Cancelled.", kb_main(_uid_of(update)))
 
 
 async def cmd_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -384,6 +540,9 @@ async def cmd_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
+    if not is_admin(update):
+        await reply(update, "⛔ Admin access only.", kind="temp")
+        return
     await show_model_list(update, context)
 
 
@@ -422,6 +581,9 @@ async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
+    if not is_admin(update):
+        await reply(update, "⛔ Admin access only.", kind="temp")
+        return
     await show_proxy_menu(update, context)
 
 
@@ -1864,7 +2026,7 @@ async def launch_job(update, context):
     su = context.user_data.pop("su", None)
     context.user_data["await"] = None
     if not su or not su.get("url") or not su.get("email"):
-        await reply(update, "Some details are missing. Please start again from 🚀 New Sign Up.", kb_main())
+        await reply(update, "Some details are missing. Please start again from 🚀 New Sign Up.", kb_main(_uid_of(update)))
         return
     app = context.application
     chat_id = update.effective_chat.id
@@ -1945,7 +2107,7 @@ async def run_loop_jobs(app: Application, chat_id: int, first_su: dict, loop_tot
     )
     if stop_reason:
         summary += f"\nℹ️ {esc(stop_reason)}"
-    await bot.send_message(chat_id, summary, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+    await bot.send_message(chat_id, summary, parse_mode=ParseMode.HTML, reply_markup=kb_main(chat_id))
 
 
 async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, run_total: int = 1) -> str:
@@ -2099,12 +2261,12 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
             await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb)
         return "ok" if result.ok else "fail"
     except asyncio.CancelledError:
-        await bot.send_message(chat_id, "⛔ Sign up cancelled. The browser has been closed.", reply_markup=kb_main())
+        await bot.send_message(chat_id, "⛔ Sign up cancelled. The browser has been closed.", reply_markup=kb_main(chat_id))
         raise
     except Exception as e:  # noqa: BLE001
         log.exception("job failed")
         await bot.send_message(chat_id, f"❌ Error{esc(run_tag)}: {esc(str(e)[:300])}", parse_mode=ParseMode.HTML,
-                               reply_markup=kb_main())
+                               reply_markup=kb_main(chat_id))
         return "fail"
     finally:
         if su.get("from_pool") and not locals().get("email_marked"):
@@ -2131,12 +2293,83 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     ud = context.user_data
 
+    # Guard admin-only sections from approved non-admin users
+    if (
+        data.startswith(("admin:", "sys:", "key:", "model:", "proxy:", "guide:"))
+        or data in ("menu:account", "menu:system", "status", "help")
+    ) and not is_admin(update):
+        await reply(update, "⛔ Admin access only.", kind="temp")
+        return
+
     if data == "menu":
         ud["await"] = None
-        await reply(update, main_text(), kb_main(), edit=True)
+        await reply(update, main_text(), kb_main(_uid_of(update)), edit=True)
+    elif data == "menu:account":
+        ud["await"] = None
+        await reply(update, "🧰 <b>Account &amp; Data</b>\nChoose a section below.", kb_account_menu(), edit=True)
+    elif data == "menu:system":
+        ud["await"] = None
+        await reply(update, "⚙️ <b>AI &amp; System</b>\nChoose a section below.", kb_system_menu(), edit=True)
+    elif data == "admin:menu":
+        ud["await"] = None
+        await show_admin_menu(update, context, edit=True)
+    elif data.startswith("admin:approve:"):
+        target_uid = int(data.rsplit(":", 1)[-1])
+        entry = store.approve_user(target_uid)
+        try:
+            await context.bot.send_message(
+                target_uid,
+                "✅ <b>Access Approved!</b>\n\nYour request has been approved by the owner. Send /menu to get started.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb_main(target_uid),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await show_admin_menu(update, context, edit=True)
+    elif data.startswith("admin:decline:"):
+        target_uid = int(data.rsplit(":", 1)[-1])
+        store.decline_user(target_uid)
+        try:
+            await context.bot.send_message(
+                target_uid,
+                "❌ <b>Access Request Declined</b>\n\nYour request was declined by the administrator.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await show_admin_menu(update, context, edit=True)
+    elif data.startswith("admin:block:"):
+        target_uid = int(data.rsplit(":", 1)[-1])
+        store.block_user(target_uid)
+        try:
+            await context.bot.send_message(
+                target_uid,
+                "🚫 <b>Access Restricted</b>\n\nYour access to this bot has been revoked by the administrator.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await show_admin_menu(update, context, edit=True)
+    elif data.startswith("admin:unblock:"):
+        target_uid = int(data.rsplit(":", 1)[-1])
+        store.unblock_user(target_uid)
+        try:
+            await context.bot.send_message(
+                target_uid,
+                "🔓 <b>Access Restored!</b>\n\nYour access has been restored by the administrator. Send /menu to continue.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb_main(target_uid),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await show_admin_menu(update, context, edit=True)
+    elif data.startswith("admin:delblock:"):
+        target_uid = int(data.rsplit(":", 1)[-1])
+        store.remove_blocked_user(target_uid)
+        await show_admin_menu(update, context, edit=True)
     elif data == "auto_details:toggle":
         store.set("auto_saved_details", not store.get("auto_saved_details"))
-        await reply(update, main_text(), kb_main(), edit=True)
+        await reply(update, main_text(), kb_main(_uid_of(update)), edit=True)
     elif data == "su:change_url":
         if "su" not in ud:
             ud["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None}
@@ -2446,7 +2679,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start_signup_flow(update, context, url=pending_url, loop_count=cnt)
     elif data in ("su:profile_last", "su:profile_skip"):
         if "su" not in ud:
-            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
             return
         if data == "su:profile_last":
             ud["su"]["data"].update(store.get("last_profile") or {})
@@ -2456,7 +2689,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ask_idphoto(update, context)
     elif data in ("su:card_last", "su:card_skip"):
         if "su" not in ud:
-            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
             return
         if data == "su:card_last":
             ud["su"]["data"].update(store.get_available_card() or store.get("last_card") or {})
@@ -2464,7 +2697,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ask_referral(update, context)
     elif data in ("su:idphoto_last", "su:idphoto_skip"):
         if "su" not in ud:
-            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
             return
         if data == "su:idphoto_last":
             avail = store.get_available_id_photo()
@@ -2480,7 +2713,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ask_referral(update, context)
     elif data in ("su:ref_last", "su:ref_skip"):
         if "su" not in ud:
-            await reply(update, "This sign up has expired. Please start again.", kb_main())
+            await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
             return
         if data == "su:ref_last":
             last_ref = (store.get("last_referral") or "").strip()
@@ -2493,13 +2726,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "su:cancel":
         ud.pop("su", None)
         ud["await"] = None
-        await reply(update, "Cancelled.", kb_main())
+        await reply(update, "Cancelled.", kb_main(_uid_of(update)))
     elif data == "job:cancel":
         job = context.application.bot_data.get("job")
         if job and not job["task"].done():
             job["task"].cancel()
         else:
-            await reply(update, "No sign up is running.", kb_main())
+            await reply(update, "No sign up is running.", kb_main(_uid_of(update)))
 
 
 # ---------------------------------------------------------------- text and photos
@@ -2637,7 +2870,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if url:
             await start_signup_flow(update, context, url)
         else:
-            await reply(update, main_text(), kb_main())
+            await reply(update, main_text(), kb_main(_uid_of(update)))
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2698,7 +2931,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_ready(update, context)
         return
 
-    await reply(update, "Use 🪪 ID Photo from the menu to save your ID photo, or attach a screenshot during sign up.", kb_main())
+    await reply(update, "Use 🪪 ID Photo from the menu to save your ID photo, or attach a screenshot during sign up.", kb_main(_uid_of(update)))
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):

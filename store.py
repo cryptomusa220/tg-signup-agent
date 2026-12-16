@@ -48,6 +48,9 @@ DEFAULTS = {
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
     "proxy_cooldowns": {},  # proxy string -> unix timestamp when cooldown ends
     "proxy_fail_counts": {},  # proxy string -> consecutive failed check rounds
+    "approved_users": {},     # str(uid) -> {"name", "username", "approved_at"}
+    "pending_users": {},      # str(uid) -> {"name", "username", "requested_at"}
+    "blocked_users": {},      # str(uid) -> {"name", "username", "blocked_at"}
 }
 
 _lock = threading.Lock()
@@ -971,3 +974,120 @@ def factory_reset() -> None:
         tmp = SETTINGS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(DEFAULTS), indent=2), encoding="utf-8")
         tmp.replace(SETTINGS_FILE)
+
+
+# ---------------------------------------------------------------- user access control
+
+def _user_entry(name: str, username: str, ts_key: str) -> dict:
+    return {
+        "name": (name or "Unknown").strip()[:80] or "Unknown",
+        "username": (username or "").lstrip("@").strip()[:64],
+        ts_key: time.strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def is_user_approved(uid: int) -> bool:
+    s = load()
+    key = str(uid)
+    return key in (s.get("approved_users") or {}) and key not in (s.get("blocked_users") or {})
+
+
+def is_user_blocked(uid: int) -> bool:
+    s = load()
+    return str(uid) in (s.get("blocked_users") or {})
+
+
+def add_pending_user(uid: int, name: str, username: str) -> bool:
+    """Record a new access request. Returns True if newly added, False if already pending."""
+    key = str(uid)
+    data = load()
+    pending = dict(data.get("pending_users") or {})
+    if key in pending:
+        pending[key]["name"] = (name or pending[key].get("name") or "Unknown").strip()[:80]
+        pending[key]["username"] = (username or "").lstrip("@").strip()[:64]
+        data["pending_users"] = pending
+        save(data)
+        return False
+    pending[key] = _user_entry(name, username, "requested_at")
+    data["pending_users"] = pending
+    save(data)
+    return True
+
+
+def approve_user(uid: int, name: str = "", username: str = "") -> dict:
+    key = str(uid)
+    data = load()
+    pending = dict(data.get("pending_users") or {})
+    approved = dict(data.get("approved_users") or {})
+    blocked = dict(data.get("blocked_users") or {})
+    prev = pending.pop(key, None) or blocked.pop(key, None) or approved.get(key) or {}
+    entry = _user_entry(name or prev.get("name", ""), username or prev.get("username", ""), "approved_at")
+    approved[key] = entry
+    data["pending_users"] = pending
+    data["approved_users"] = approved
+    data["blocked_users"] = blocked
+    save(data)
+    return entry
+
+
+def decline_user(uid: int) -> dict | None:
+    key = str(uid)
+    data = load()
+    pending = dict(data.get("pending_users") or {})
+    removed = pending.pop(key, None)
+    data["pending_users"] = pending
+    save(data)
+    return removed
+
+
+def block_user(uid: int) -> dict | None:
+    key = str(uid)
+    data = load()
+    pending = dict(data.get("pending_users") or {})
+    approved = dict(data.get("approved_users") or {})
+    blocked = dict(data.get("blocked_users") or {})
+    prev = approved.pop(key, None) or pending.pop(key, None) or blocked.get(key)
+    if not prev:
+        return None
+    entry = _user_entry(prev.get("name", ""), prev.get("username", ""), "blocked_at")
+    blocked[key] = entry
+    data["pending_users"] = pending
+    data["approved_users"] = approved
+    data["blocked_users"] = blocked
+    save(data)
+    return entry
+
+
+def unblock_user(uid: int) -> dict | None:
+    key = str(uid)
+    data = load()
+    blocked = dict(data.get("blocked_users") or {})
+    approved = dict(data.get("approved_users") or {})
+    prev = blocked.pop(key, None)
+    if not prev:
+        return None
+    entry = _user_entry(prev.get("name", ""), prev.get("username", ""), "approved_at")
+    approved[key] = entry
+    data["blocked_users"] = blocked
+    data["approved_users"] = approved
+    save(data)
+    return entry
+
+
+def remove_blocked_user(uid: int) -> dict | None:
+    key = str(uid)
+    data = load()
+    blocked = dict(data.get("blocked_users") or {})
+    removed = blocked.pop(key, None)
+    data["blocked_users"] = blocked
+    save(data)
+    return removed
+
+
+def get_access_lists() -> tuple[dict, dict, dict]:
+    s = load()
+    return (
+        dict(s.get("pending_users") or {}),
+        dict(s.get("approved_users") or {}),
+        dict(s.get("blocked_users") or {}),
+    )
