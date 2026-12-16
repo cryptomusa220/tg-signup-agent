@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.5"
+VERSION = "5.6"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -2721,7 +2721,7 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
         f"📚 Recipes: <b>{recs_cnt}</b> | ⭐ Active: {act_txt}",
     ]
     rows = [
-        [B("➕ Add Gmail Account", callback_data="pb:add_gmail")],
+        [B("➕ Add Gmail Account", callback_data="pb:add_gmail"), B("🍪 Import Cookies", callback_data="pb:cookies")],
         [B("💬 Run Command / Recipe", callback_data="pb:run"), B("📸 Screenshot", callback_data="pb:shot")],
         [B("📚 My Browser Recipes", callback_data="pb:rec:menu")],
         [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
@@ -2985,7 +2985,7 @@ async def run_pb_job(
             m = await bot.send_photo(chat_id, shot, caption=caption[:1000], parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
         else:
             m = await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
-        pb_job["ask_ids"].append(m.message_id)
+        pb_job.setdefault("ask_ids", []).append(m.message_id)
         try:
             # Never auto-cancel: wait until Boss replies or explicitly taps Stop Task
             kind, val = await fut
@@ -3013,7 +3013,7 @@ async def run_pb_job(
             m = await bot.send_photo(chat_id, shot, caption=caption[:1000], parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             m = await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb)
-        pb_job["ask_ids"].append(m.message_id)
+        pb_job.setdefault("ask_ids", []).append(m.message_id)
         try:
             kind, val = await fut
             if kind in ("done_save", "done_nosave"):
@@ -3327,6 +3327,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if 0 <= i < len(recs):
             pb.pb_delete_recipe(recs[i][0])
         await show_pb_recipe_menu(update, context, edit=True)
+    elif data == "pb:cookies":
+        ud["await"] = "pb_cookies"
+        await reply(
+            update,
+            "🍪 <b>Import Browser Cookies (JSON)</b>\n\n"
+            "If Google blocks automated sign-in on this device, export your Gmail/Google cookies as <b>JSON</b> "
+            "(using <i>Cookie-Editor</i> extension in Chrome/Kiwi/Mises) and either:\n"
+            "• <b>Paste the JSON</b> here, OR\n"
+            "• <b>Upload the .json file</b> directly.\n\n"
+            "<i>Your message/file will be deleted immediately after import, and the login stays saved permanently in My Browser.</i>",
+            M([[B("❌ Cancel", callback_data="pb:menu")]]),
+            kind="prompt",
+        )
     elif data == "pb:reset_ask":
         await reply(
             update,
@@ -3884,6 +3897,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["await"] = None
         await reply(update, f"✅ My Browser {slot.replace('_', ' ')} saved: <code>{esc(text.strip())}</code>", kind="temp")
         await show_pb_model_menu(update, context, edit=False)
+    elif waiting == "pb_cookies":
+        ud.pop("await", None)
+        try:
+            await update.message.delete()
+        except BadRequest:
+            pass
+        await _handle_pb_cookies_input(update, context, text)
     elif waiting == "pb_cmd":
         ud["await"] = None
         raw_cmd = text.strip()
@@ -4252,6 +4272,34 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, "Use 🪪 ID Photo from the menu to save your ID photo, or attach a screenshot during sign up.", kb_main(_uid_of(update)))
 
 
+async def _handle_pb_cookies_input(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str):
+    if not is_admin(update):
+        return
+    status = await update.effective_chat.send_message("🍪 Importing cookies into My Browser & opening Gmail…")
+    try:
+        cnt, shot, url = await pb.import_cookies(context.application.bot_data["pw"], raw_text, headless=HEADLESS)
+        try:
+            await status.delete()
+        except Exception:  # noqa: BLE001
+            pass
+        cap = f"✅ <b>Imported {cnt} cookies</b> into My Browser!\n🔗 <code>{esc(url[:140])}</code>"
+        kb = M([[B("🖥️ My Browser", callback_data="pb:menu")], [B("◀️ Main Menu", callback_data="menu")]])
+        if shot:
+            await update.effective_chat.send_photo(shot, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            await update.effective_chat.send_message(cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception as e:  # noqa: BLE001
+        try:
+            await status.delete()
+        except Exception:  # noqa: BLE001
+            pass
+        await reply(
+            update,
+            f"❌ Cookie import failed: <code>{esc(str(e)[:250])}</code>\nMake sure it is valid Cookie-Editor JSON.",
+            M([[B("🍪 Try Again", callback_data="pb:cookies")], [B("🖥️ My Browser", callback_data="pb:menu")]]),
+        )
+
+
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return await deny(update)
@@ -4260,6 +4308,19 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ud = context.user_data
     waiting = ud.get("await")
+    if waiting == "pb_cookies" and is_admin(update):
+        ud.pop("await", None)
+        if PROMPT_MSGS.get(update.effective_chat.id):
+            await delete_now(update.get_bot(), update.effective_chat.id, [PROMPT_MSGS.pop(update.effective_chat.id)])
+        f = await doc.get_file()
+        raw_bytes = bytes(await f.download_as_bytearray())
+        try:
+            await update.message.delete()
+        except BadRequest:
+            pass
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+        await _handle_pb_cookies_input(update, context, raw_text)
+        return
     if waiting not in ("email_add", "email_rem"):
         await reply(
             update,

@@ -267,6 +267,7 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
             "--disable-default-apps",
+            "--disable-infobars",
             "--mute-audio",
         ]
         if sys.platform.startswith("linux"):
@@ -278,14 +279,36 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
                 "--disable-software-rasterizer",
                 "--renderer-process-limit=2",
             ])
-        ctx = await pw.chromium.launch_persistent_context(
-            user_data_dir=str(PB_PROFILE_DIR),
-            headless=headless,
-            args=args,
-            viewport=br.VIEWPORT,
-            user_agent=br.USER_AGENT,
-            locale="en-US",
-        )
+        launch_kwargs = {
+            "user_data_dir": str(PB_PROFILE_DIR),
+            "headless": headless,
+            "args": args,
+            "ignore_default_args": ["--enable-automation"],
+            "viewport": br.VIEWPORT,
+            "locale": "en-US",
+        }
+        # Prefer real Chrome (PC) or full Chromium channel (new headless, not headless_shell)
+        # so Google Sign-In does not flag the browser as automated/insecure.
+        channels = (["chrome", "chromium", None] if not sys.platform.startswith("linux") else ["chromium", None])
+        ctx = None
+        last_err = None
+        for ch in channels:
+            kw = dict(launch_kwargs)
+            if ch:
+                kw["channel"] = ch
+            try:
+                ctx = await pw.chromium.launch_persistent_context(**kw)
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+        if ctx is None:
+            raise last_err or RuntimeError("Failed to launch persistent Chromium")
+        try:
+            await ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+        except Exception:  # noqa: BLE001
+            pass
         _active_ctx = ctx
         _active_page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         _active_page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
@@ -324,6 +347,75 @@ async def take_screenshot(pw: Playwright, headless: bool = True) -> tuple[bytes 
     except Exception:  # noqa: BLE001
         shot = None
     return shot, page.url
+
+
+def parse_cookie_json(raw_text: str) -> list[dict]:
+    """Parse Cookie-Editor / EditThisCookie / Playwright JSON cookies into Playwright format."""
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```[a-zA-Z]*\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt)
+    data = json.loads(txt)
+    if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+        data = data["cookies"]
+    if not isinstance(data, list):
+        raise ValueError("Expected a JSON list of cookies")
+    ss_map = {
+        "strict": "Strict",
+        "lax": "Lax",
+        "none": "None",
+        "no_restriction": "None",
+        "unspecified": "Lax",
+    }
+    cleaned: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") if item.get("value") is not None else "")
+        domain = str(item.get("domain") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not name or (not domain and not url):
+            continue
+        c: dict = {"name": name, "value": value}
+        if domain:
+            c["domain"] = domain
+            c["path"] = str(item.get("path") or "/")
+        else:
+            c["url"] = url
+        if "secure" in item:
+            c["secure"] = bool(item["secure"])
+        if "httpOnly" in item:
+            c["httpOnly"] = bool(item["httpOnly"])
+        ss = str(item.get("sameSite") or "").strip().lower()
+        if ss in ss_map:
+            c["sameSite"] = ss_map[ss]
+            if c["sameSite"] == "None":
+                c["secure"] = True
+        exp = item.get("expires", item.get("expirationDate"))
+        if isinstance(exp, (int, float)) and exp > 0:
+            c["expires"] = float(exp)
+        cleaned.append(c)
+    if not cleaned:
+        raise ValueError("No valid cookies found in JSON")
+    return cleaned
+
+
+async def import_cookies(pw: Playwright, raw_text: str, headless: bool = True) -> tuple[int, bytes | None, str]:
+    """Import cookies into the persistent profile and verify by opening Gmail."""
+    cookies = parse_cookie_json(raw_text)
+    page = await ensure_page(pw, headless=headless)
+    await page.context.add_cookies(cookies)
+    try:
+        await page.goto("https://mail.google.com/", wait_until="domcontentloaded", timeout=30000)
+        await asyncio.sleep(2.5)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        shot = await page.screenshot(type="jpeg", quality=75, timeout=15000, animations="disabled")
+    except Exception:  # noqa: BLE001
+        shot = None
+    return len(cookies), shot, page.url
 
 
 # ---------------------------------------------------------------- interactive AI runner (never auto-cancels)
