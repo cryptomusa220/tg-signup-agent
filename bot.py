@@ -36,7 +36,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.1"
+VERSION = "5.2"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -1252,8 +1252,9 @@ async def analyze_recipe_with_ai(update, context):
         "You are an expert browser-automation recipe planner. The user is teaching a signup bot "
         "how to sign up on a website using text instructions and optional marked screenshots "
         "(where colored circles/arrows highlight buttons or fields). "
-        "Return ONLY valid JSON with two keys: "
+        "Return ONLY valid JSON with three keys: "
         '{"summary": "concise numbered step-by-step plan in clear English (max 8 lines)", '
+        '"required_fields": ["list of needed user inputs from: name, dob, gender, password, username, phone, referral_code, id_photo, card"], '
         '"questions": ["at most 2 short clarifying questions ONLY if critical steps are unclear, otherwise []"]}.'
     )
     parts = [
@@ -1267,23 +1268,32 @@ async def analyze_recipe_with_ai(update, context):
 
     ai_summary = ""
     questions: list[str] = []
+    ai_fields: list[str] = []
     try:
         res = await gemini.generate_json(api_key, model, sys_prompt, parts)
         ai_summary = str(res.get("summary") or "").strip()
         raw_q = res.get("questions") or []
         if isinstance(raw_q, list):
             questions = [str(q).strip() for q in raw_q if str(q).strip()][:2]
+        raw_f = res.get("required_fields") or []
+        if isinstance(raw_f, list):
+            ai_fields = [str(x).strip().lower() for x in raw_f if str(x).strip()]
     except Exception:  # noqa: BLE001
         ai_summary = ""
         questions = []
 
+    inferred = store.infer_recipe_fields(inst, ai_summary)
+    req_fields = list(dict.fromkeys(ai_fields + [x for x in inferred if x not in ai_fields]))
     draft["ai_plan"] = ai_summary
+    draft["required_fields"] = req_fields
     dom = domain_of(url)
     lines = [f"🤖 <b>Recipe Review — {esc(dom)}</b>"]
     if ai_summary:
         lines.append("")
         lines.append("<b>Understood Steps:</b>")
         lines.append(esc(ai_summary[:1200]))
+    if req_fields:
+        lines.append(f"\n📋 <b>Required Info:</b> {esc(', '.join(req_fields))}")
     if photos:
         lines.append(f"\n📸 Marked screenshots ready: <b>{len(photos)}</b>")
     if questions:
@@ -1517,21 +1527,149 @@ async def maybe_alert_low_emails(bot, chat_id: int, remaining: int):
         )
 
 
-def _fill_auto_saved_data(su_data: dict, s_now: dict):
-    su_data.update(s_now.get("last_profile") or {})
-    if s_now.get("verify_method", "id_photo") == "card":
-        su_data.update(store.get_available_card(data=s_now) or {})
+_FIELD_LABELS = {
+    "name": "Full Name (e.g. John Smith)",
+    "dob": "Date of Birth (e.g. 1998-05-14)",
+    "gender": "Gender (e.g. Male / Female)",
+    "password": "Password",
+    "username": "Username",
+    "phone": "Phone Number",
+    "referral_code": "Referral Code",
+    "id_photo": "ID Photo (from saved pool or upload)",
+    "card": "Virtual Card (from saved pool or enter)",
+}
+
+
+def _recipe_req_fields(rec: dict | None) -> list[str]:
+    if not rec:
+        return []
+    rf = list(rec.get("required_fields") or [])
+    if not rf:
+        rf = store.infer_recipe_fields(rec.get("instructions", ""), rec.get("ai_plan", ""))
+    return rf
+
+
+def _fill_auto_saved_data(
+    su_data: dict,
+    s_now: dict,
+    *,
+    domain: str = "",
+    required_fields: list[str] | None = None,
+    notes_out: list[str] | None = None,
+):
+    site_data, site_notes = store.get_site_last_details(domain) if domain else ({}, [])
+    if site_data:
+        su_data.update(site_data)
+        if notes_out is not None and site_notes:
+            for sn in site_notes:
+                if sn not in notes_out:
+                    notes_out.append(sn)
     else:
+        su_data.update(s_now.get("last_profile") or {})
+        last_ref = (s_now.get("last_referral") or "").strip()
+        if last_ref and (required_fields is None or "referral_code" in required_fields):
+            su_data["referral_code"] = last_ref
+
+    need_card = (
+        ("card" in required_fields)
+        if required_fields is not None
+        else (s_now.get("verify_method", "id_photo") == "card")
+    )
+    need_id = (
+        ("id_photo" in required_fields)
+        if required_fields is not None
+        else (s_now.get("verify_method", "id_photo") == "id_photo")
+    )
+    if need_card:
+        su_data.update(store.get_available_card(data=s_now) or {})
+    if need_id:
         avail_id = store.get_available_id_photo(data=s_now)
         if avail_id:
             fp = store.id_photo_path(avail_id, data=s_now)
             if fp:
                 su_data["id_photo"] = fp
                 su_data["id_photo_id"] = avail_id["id"]
-    last_ref = (s_now.get("last_referral") or "").strip()
-    if last_ref:
-        su_data["referral_code"] = last_ref
     pf.derive(su_data)
+
+
+async def ask_recipe_details(update, context):
+    su = context.user_data.get("su") or {}
+    dom = su.get("recipe_domain") or domain_of(su.get("url") or "")
+    req = list(su.get("required_fields") or [])
+    text_fields = [f for f in req if f not in ("id_photo", "card")]
+    site_data, _ = store.get_site_last_details(dom)
+    context.user_data["await"] = "su_recipe_details"
+
+    lines = [
+        f"📚 <b>Recipe: {esc(dom)}</b>",
+        f"📧 Email: <code>{esc(su.get('email', ''))}</code>",
+        "",
+    ]
+    if text_fields:
+        lines.append("📝 <b>Send the required details for this recipe:</b>")
+        for f in text_fields:
+            lines.append(f"• {esc(_FIELD_LABELS.get(f, f))}")
+        lines.append("")
+        lines.append("<i>You can send them in one message (one per line or comma-separated).</i>")
+    else:
+        lines.append("📝 Send any extra details/notes for this recipe, or tap Start below.")
+
+    rows = []
+    if site_data:
+        rows.append([B(f"♻️ Use Last Saved ({dom[:18]})", callback_data="su:rec_last")])
+    rows.append([B("⏭ Start Now", callback_data="su:rec_skip")])
+    rows.append([B("❌ Cancel", callback_data="su:cancel")])
+    await reply(update, "\n".join(lines), M(rows), kind="prompt")
+
+
+async def handle_recipe_details_text(update, context, text: str):
+    ud = context.user_data
+    su = ud.get("su")
+    if not su:
+        await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
+        return
+    req = list(su.get("required_fields") or [])
+    raw = text.strip()
+    if raw:
+        parse_notes(su, raw)
+        # Extract gender if mentioned directly (e.g. "Male" or "Female")
+        m_g = re.search(r"\b(male|female|non-binary|other)\b", raw, re.I)
+        if m_g and "gender" not in su["data"]:
+            su["data"]["gender"] = m_g.group(1).capitalize()
+        # Extract password if labeled or last token when password is required
+        m_pw = re.search(r"(?:password|pass)\s*[:=]\s*([^\s,]+)", raw, re.I)
+        if m_pw:
+            su["data"]["password"] = m_pw.group(1).strip()
+        elif "password" in req and "password" not in su["data"]:
+            parts = [p.strip() for p in re.split(r"[,\n]+", raw) if p.strip()]
+            if parts and not re.match(r"^(male|female|\d{4}-\d{2}-\d{2})$", parts[-1], re.I):
+                if len(parts[-1]) >= 6 and " " not in parts[-1]:
+                    su["data"]["password"] = parts[-1]
+        if any(k in pf.SECRET_KEYS for k in su["data"]):
+            try:
+                await update.message.delete()
+            except BadRequest:
+                pass
+    s_now = store.load()
+    if "card" in req and not su["data"].get("card_number"):
+        c = store.get_available_card(data=s_now)
+        if c:
+            su["data"].update(c)
+        else:
+            await ask_card(update, context)
+            return
+    if "id_photo" in req and not su["data"].get("id_photo"):
+        avail_id = store.get_available_id_photo(data=s_now)
+        if avail_id:
+            fp = store.id_photo_path(avail_id, data=s_now)
+            if fp:
+                su["data"]["id_photo"] = fp
+                su["data"]["id_photo_id"] = avail_id["id"]
+        else:
+            await ask_idphoto(update, context)
+            return
+    pf.derive(su["data"])
+    await launch_job(update, context)
 
 
 async def show_emails_menu(update, context, edit=True):
@@ -1657,7 +1795,16 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
         return
     context.user_data.pop("su_pending_url", None)
     context.user_data.pop("su_pending_loop", None)
-    context.user_data["su"] = {"url": None, "email": None, "notes": [], "data": {}, "hint": None, "loop_total": loop_count}
+    act_rec = store.get_active_recipe() if s.get("use_recipes", True) else None
+    rec_dom = (act_rec or {}).get("domain", "")
+    rec_fields = _recipe_req_fields(act_rec)
+    if act_rec and not url:
+        url = (act_rec.get("start_url") or f"https://{rec_dom}").strip()
+
+    context.user_data["su"] = {
+        "url": None, "email": None, "notes": [], "data": {}, "hint": None,
+        "loop_total": loop_count, "recipe_domain": rec_dom, "required_fields": rec_fields,
+    }
     if url:
         store.set("last_url", url)
         context.user_data["su"]["url"] = url
@@ -1667,19 +1814,25 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
             context.user_data["su"]["from_pool"] = True
             await maybe_alert_low_emails(update.get_bot(), update.effective_chat.id, rem)
             if s.get("auto_saved_details"):
-                _fill_auto_saved_data(context.user_data["su"]["data"], s)
+                _fill_auto_saved_data(
+                    context.user_data["su"]["data"], s,
+                    domain=rec_dom,
+                    required_fields=rec_fields if act_rec else None,
+                    notes_out=context.user_data["su"]["notes"],
+                )
                 await launch_job(update, context)
+            elif act_rec:
+                await reply(update, f"📧 Using backup email: <code>{esc(next_em)}</code>", kind="temp")
+                await ask_recipe_details(update, context)
             else:
                 await reply(update, f"📧 Using backup email: <code>{esc(next_em)}</code>", kind="temp")
                 await ask_profile(update, context)
         else:
             context.user_data["await"] = "su_email"
-            await reply(update, f"🔗 Site: {esc(url)}\n\n📧 Send the email address to sign up with.", kind="prompt")
-    elif s.get("auto_saved_details") and (
-        (store.get_active_recipe() or {}).get("start_url") or (s.get("last_url") or "").strip()
-    ):
-        act_rec = store.get_active_recipe() if s.get("use_recipes", True) else None
-        last_url = ((act_rec or {}).get("start_url") or s.get("last_url") or "").strip()
+            head_txt = f"📚 <b>Active Recipe:</b> <code>{esc(rec_dom)}</code>\n🔗 Site: {esc(url)}" if act_rec else f"🔗 Site: {esc(url)}"
+            await reply(update, f"{head_txt}\n\n📧 Send the email address to sign up with.", kind="prompt")
+    elif s.get("auto_saved_details") and (s.get("last_url") or "").strip():
+        last_url = s["last_url"].strip()
         context.user_data["su"]["url"] = last_url
         next_em, rem = store.pop_next_email() if s.get("use_backup_emails", True) else (None, -1)
         if next_em:
@@ -2180,6 +2333,8 @@ async def launch_job(update, context):
     if not su or not su.get("url") or not su.get("email"):
         await reply(update, "Some details are missing. Please start again from 🚀 New Sign Up.", kb_main(_uid_of(update)))
         return
+    rec_dom = su.get("recipe_domain") or domain_of(su["url"])
+    store.save_site_last_details(rec_dom, su.get("data") or {}, su.get("notes") or [])
     app = context.application
     chat_id = update.effective_chat.id
     loop_total = max(1, int(su.get("loop_total") or 1))
@@ -2218,13 +2373,19 @@ async def run_loop_jobs(app: Application, chat_id: int, first_su: dict, loop_tot
                 await maybe_alert_low_emails(bot, chat_id, rem)
                 s_next = store.load()
                 d_next = dict(template_data)
+                notes_next = list(template_notes)
                 if s_next.get("auto_saved_details"):
-                    _fill_auto_saved_data(d_next, s_next)
+                    _fill_auto_saved_data(
+                        d_next, s_next,
+                        domain=first_su.get("recipe_domain") or domain_of(template_url),
+                        required_fields=first_su.get("required_fields") or None,
+                        notes_out=notes_next,
+                    )
                 cur_su = {
                     "url": template_url,
                     "email": next_em,
                     "from_pool": True,
-                    "notes": list(template_notes),
+                    "notes": notes_next,
                     "data": d_next,
                     "hint": template_hint,
                     "loop_total": loop_total,
@@ -2814,6 +2975,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 draft.get("instructions", ""),
                 ai_plan=draft.get("ai_plan", ""),
                 guide_images_bytes=draft.get("photos") or [],
+                required_fields=draft.get("required_fields"),
             )
             store.set("active_recipe", dom)
             store.set("last_url", draft["url"])
@@ -2929,6 +3091,29 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ud["su"]["data"]["referral_code"] = last_ref
         ud["await"] = "su_notes"
         await show_ready(update, context)
+    elif data in ("su:rec_last", "su:rec_skip"):
+        if "su" not in ud:
+            await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
+            return
+        s_now = store.load()
+        dom = ud["su"].get("recipe_domain") or domain_of(ud["su"].get("url") or "")
+        req = list(ud["su"].get("required_fields") or [])
+        if data == "su:rec_last":
+            _fill_auto_saved_data(
+                ud["su"]["data"], s_now,
+                domain=dom, required_fields=req, notes_out=ud["su"]["notes"]
+            )
+        else:
+            if "card" in req and not ud["su"]["data"].get("card_number"):
+                ud["su"]["data"].update(store.get_available_card(data=s_now) or {})
+            if "id_photo" in req and not ud["su"]["data"].get("id_photo"):
+                avail_id = store.get_available_id_photo(data=s_now)
+                if avail_id:
+                    fp = store.id_photo_path(avail_id, data=s_now)
+                    if fp:
+                        ud["su"]["data"]["id_photo"] = fp
+                        ud["su"]["data"]["id_photo_id"] = avail_id["id"]
+        await launch_job(update, context)
     elif data == "su:start":
         await launch_job(update, context)
     elif data == "su:cancel":
@@ -3063,6 +3248,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 draft["instructions"],
                 ai_plan=draft.get("ai_plan", ""),
                 guide_images_bytes=draft.get("photos") or [],
+                required_fields=draft.get("required_fields"),
             )
             store.set("active_recipe", dom)
             store.set("last_url", draft["url"])
@@ -3114,25 +3300,22 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         ud["su"]["email"] = email
         s_now = store.load()
+        rec_dom = ud["su"].get("recipe_domain") or ""
+        req_f = ud["su"].get("required_fields") or []
         if s_now.get("auto_saved_details"):
-            d = ud["su"]["data"]
-            d.update(s_now.get("last_profile") or {})
-            if s_now.get("verify_method", "id_photo") == "card":
-                d.update(store.get_available_card(data=s_now) or {})
-            else:
-                avail_id = store.get_available_id_photo(data=s_now)
-                if avail_id:
-                    fp = store.id_photo_path(avail_id, data=s_now)
-                    if fp:
-                        d["id_photo"] = fp
-                        d["id_photo_id"] = avail_id["id"]
-            last_ref = (s_now.get("last_referral") or "").strip()
-            if last_ref:
-                d["referral_code"] = last_ref
-            pf.derive(d)
+            _fill_auto_saved_data(
+                ud["su"]["data"], s_now,
+                domain=rec_dom,
+                required_fields=req_f if rec_dom else None,
+                notes_out=ud["su"]["notes"],
+            )
             await launch_job(update, context)
+        elif rec_dom:
+            await ask_recipe_details(update, context)
         else:
             await ask_profile(update, context)
+    elif waiting == "su_recipe_details":
+        await handle_recipe_details_text(update, context, text)
     elif waiting == "su_profile":
         await handle_profile_text(update, context, text)
     elif waiting == "su_card":

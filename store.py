@@ -53,6 +53,7 @@ DEFAULTS = {
     "pending_users": {},      # str(uid) -> {"name", "username", "requested_at"}
     "blocked_users": {},      # str(uid) -> {"name", "username", "blocked_at"}
     "active_recipe": "",      # selected recipe domain (empty = none selected)
+    "site_last_details": {},  # domain -> {"data": {...}, "notes": [...]} saved per recipe/site
 }
 
 GLOBAL_KEYS = frozenset({
@@ -331,6 +332,28 @@ def save_recipe(domain: str, recipe: dict) -> None:
     )
 
 
+_RECIPE_FIELD_PATTERNS = [
+    ("name", r"\b(first\s*name|last\s*name|surname|full\s*name|your\s*name)\b"),
+    ("dob", r"\b(date\s*of\s*birth|dob|birthday|birth\s*(?:day|month|year|date))\b"),
+    ("gender", r"\b(gender|male|female|sex)\b"),
+    ("password", r"\b(password|passcode|new\s*password)\b"),
+    ("username", r"\b(username|user\s*name|handle)\b"),
+    ("phone", r"\b(phone\s*number|mobile\s*number)\b"),
+    ("referral_code", r"\b(referral|invite\s*code|redeem\s*code|promo\s*code)\b"),
+    ("id_photo", r"\b(id\s*photo|id\s*card|passport|driver.?s\s*licen[sc]e|identity\s*document|selfie)\b"),
+    ("card", r"\b(credit\s*card|debit\s*card|virtual\s*card|cvv|card\s*number)\b"),
+]
+
+
+def infer_recipe_fields(instructions: str, ai_plan: str = "") -> list[str]:
+    text = f"{instructions or ''}\n{ai_plan or ''}"
+    found = []
+    for key, pat in _RECIPE_FIELD_PATTERNS:
+        if re.search(pat, text, re.I):
+            found.append(key)
+    return found
+
+
 def save_custom_recipe(
     domain: str,
     start_url: str,
@@ -338,6 +361,7 @@ def save_custom_recipe(
     *,
     ai_plan: str = "",
     guide_images_bytes: list[bytes] | None = None,
+    required_fields: list[str] | None = None,
 ) -> dict:
     """Save or update a user-written AI recipe (with optional marked reference screenshots)."""
     _ensure_dirs()
@@ -352,18 +376,53 @@ def save_custom_recipe(
             saved_imgs.append(fname)
     now_str = time.strftime("%Y-%m-%d %H:%M")
     variants = _extract_variants(existing)
+    req_fields = list(required_fields) if required_fields is not None else (
+        existing.get("required_fields") or infer_recipe_fields(instructions, ai_plan)
+    )
     record = {
         "domain": domain,
         "start_url": start_url or existing.get("start_url", ""),
         "saved_at": now_str,
         "instructions": (instructions or "").strip(),
         "ai_plan": (ai_plan or existing.get("ai_plan") or "").strip(),
+        "required_fields": req_fields,
         "guide_images": saved_imgs[-8:],
         "variants": variants,
         "steps": variants[-1]["steps"] if variants else [],
     }
     save_recipe(domain, record)
     return record
+
+
+_VOLATILE_SITE_KEYS = frozenset({
+    "email", "id_photo", "id_photo_id",
+    "card_number", "card_expiry", "card_cvv", "card_zip", "card_country",
+})
+
+
+def save_site_last_details(domain: str, data: dict, notes: list[str] | None = None) -> None:
+    dom = (domain or "").strip().lower()
+    if not dom:
+        return
+    clean_data = {
+        k: v for k, v in (data or {}).items()
+        if k not in _VOLATILE_SITE_KEYS and v not in ("", None)
+    }
+    clean_notes = [str(n).strip() for n in (notes or []) if str(n).strip()]
+    s = load()
+    all_sites = dict(s.get("site_last_details") or {})
+    all_sites[dom] = {"data": clean_data, "notes": clean_notes}
+    s["site_last_details"] = all_sites
+    save(s)
+
+
+def get_site_last_details(domain: str) -> tuple[dict, list[str]]:
+    dom = (domain or "").strip().lower()
+    if not dom:
+        return {}, []
+    s = load()
+    entry = (s.get("site_last_details") or {}).get(dom) or {}
+    return dict(entry.get("data") or {}), list(entry.get("notes") or [])
 
 
 def recipe_guide_image_paths(domain: str) -> list[str]:
@@ -405,6 +464,7 @@ def add_recipe_variant(domain: str, start_url: str, steps: list[dict], verify_me
         "saved_at": now_str,
         "instructions": existing.get("instructions", ""),
         "ai_plan": existing.get("ai_plan", ""),
+        "required_fields": list(existing.get("required_fields") or []),
         "guide_images": list(existing.get("guide_images") or []),
         "variants": kept,
         "steps": kept[-1]["steps"],
