@@ -13,6 +13,7 @@ import asyncio
 import json
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -43,6 +44,12 @@ _pb_lock = threading.Lock()
 _ctx_lock = asyncio.Lock()
 _active_ctx: BrowserContext | None = None
 _active_page: Page | None = None
+_live_server: asyncio.AbstractServer | None = None
+_live_port: int = 0
+_live_status: str = 'Idle'
+_last_frame: bytes = b''
+_last_frame_ts: float = 0.0
+_frame_lock = asyncio.Lock()
 
 
 # ---------------------------------------------------------------- storage
@@ -321,8 +328,21 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
         return _active_page
 
 
+async def stop_live_view() -> None:
+    global _live_server, _live_port
+    if _live_server is not None:
+        try:
+            _live_server.close()
+            await _live_server.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+        _live_server = None
+        _live_port = 0
+
+
 async def close_browser() -> None:
     global _active_ctx, _active_page
+    await stop_live_view()
     async with _ctx_lock:
         if _active_ctx is not None:
             try:
@@ -470,27 +490,300 @@ async def import_cookies(pw: Playwright, raw_text: str, headless: bool = True) -
     return len(cookies), shot, page.url
 
 
+
+# ---------------------------------------------------------------- live web preview server (zero deps)
+
+LIVE_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>My Browser — Live View</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0b1020;color:#e6edf7;font-family:system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;min-height:100vh}
+  .bar{display:flex;gap:6px;align-items:center;padding:8px 10px;background:#131b31;border-bottom:1px solid #243050;flex-wrap:wrap}
+  .dot{width:9px;height:9px;border-radius:50%;background:#22c55e;flex-shrink:0}
+  .dot.off{background:#ef4444}
+  .st{font-size:12px;color:#93c5fd;flex:1;min-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .urlrow{display:flex;gap:6px;padding:6px 10px;background:#0f1629;border-bottom:1px solid #1e293b}
+  input[type=text]{flex:1;background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:7px 10px;font-size:13px;outline:none}
+  button{background:#2563eb;color:#fff;border:none;border-radius:8px;padding:7px 11px;font-size:12px;font-weight:600;cursor:pointer}
+  button.sec{background:#1e293b;border:1px solid #334155;color:#cbd5e1}
+  button:active{opacity:.8}
+  .stage{flex:1;display:flex;align-items:center;justify-content:center;padding:6px;overflow:auto;position:relative}
+  #screen{max-width:100%;height:auto;border:1px solid #334155;border-radius:8px;cursor:crosshair;background:#000;touch-action:manipulation}
+  .ctrl{display:flex;gap:6px;padding:8px 10px;background:#131b31;border-top:1px solid #243050;flex-wrap:wrap;align-items:center}
+  .hint{font-size:11px;color:#94a3b8;width:100%}
+</style>
+</head>
+<body>
+  <div class="bar">
+    <span id="dot" class="dot"></span>
+    <span id="st" class="st">Connecting to My Browser…</span>
+    <button class="sec" onclick="nav('back')">⬅️</button>
+    <button class="sec" onclick="nav('reload')">🔄</button>
+    <button class="sec" onclick="scr(-450)">⬆️</button>
+    <button class="sec" onclick="scr(450)">⬇️</button>
+    <button class="sec" id="pbtn" onclick="togglePause()">⏸ Pause</button>
+  </div>
+  <div class="urlrow">
+    <input id="url" type="text" placeholder="https://mail.google.com/">
+    <button onclick="goUrl()">Go</button>
+  </div>
+  <div class="stage">
+    <img id="screen" alt="Live Browser Screen" src="/frame.jpg">
+  </div>
+  <div class="ctrl">
+    <input id="txt" type="text" placeholder="Type text into focused box…">
+    <button onclick="sendText(false)">Type</button>
+    <button class="sec" onclick="sendKey('Enter')">Enter</button>
+    <button class="sec" onclick="sendKey('Backspace')">⌫</button>
+    <div class="hint">Tap anywhere on the screen above to click directly inside My Browser.</div>
+  </div>
+<script>
+const img = document.getElementById('screen');
+const stEl = document.getElementById('st');
+const urlEl = document.getElementById('url');
+const dot = document.getElementById('dot');
+let paused = false, busy = false, vw = 1280, vh = 900;
+
+async function post(path, body){
+  try {
+    await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    setTimeout(tick, 250);
+  } catch(e){}
+}
+function nav(cmd){ post('/nav', {cmd}); }
+function scr(dy){ post('/scroll', {dy}); }
+function goUrl(){
+  let u = urlEl.value.trim();
+  if(!u) return;
+  if(!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  post('/goto', {url: u});
+}
+function sendText(enter){
+  const el = document.getElementById('txt');
+  if(!el.value) return;
+  post('/type', {text: el.value, enter: !!enter});
+  el.value = '';
+}
+function sendKey(key){ post('/key', {key}); }
+function togglePause(){
+  paused = !paused;
+  document.getElementById('pbtn').textContent = paused ? '▶️ Live' : '⏸ Pause';
+  if(!paused) tick();
+}
+img.addEventListener('click', (ev)=>{
+  const r = img.getBoundingClientRect();
+  const x = Math.round((ev.clientX - r.left) * (vw / r.width));
+  const y = Math.round((ev.clientY - r.top) * (vh / r.height));
+  post('/click', {x, y});
+});
+document.getElementById('url').addEventListener('keydown', e=>{ if(e.key==='Enter') goUrl(); });
+document.getElementById('txt').addEventListener('keydown', e=>{ if(e.key==='Enter') sendText(true); });
+
+async function pollStatus(){
+  try {
+    const r = await fetch('/status');
+    const j = await r.json();
+    dot.className = 'dot';
+    stEl.textContent = (j.status || 'Live') + (j.url ? ' — ' + j.url : '');
+    if(document.activeElement !== urlEl && j.url) urlEl.value = j.url;
+    if(j.viewport){ vw = j.viewport[0]; vh = j.viewport[1]; }
+  } catch(e){
+    dot.className = 'dot off';
+    stEl.textContent = 'Disconnected';
+  }
+}
+function tick(){
+  if(paused || document.hidden || busy) return;
+  busy = true;
+  const next = new Image();
+  next.onload = ()=>{ img.src = next.src; busy = false; };
+  next.onerror = ()=>{ busy = false; };
+  next.src = '/frame.jpg?t=' + Date.now();
+}
+setInterval(tick, 900);
+setInterval(pollStatus, 1800);
+pollStatus();
+</script>
+</body>
+</html>
+"""
+
+
+def _lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _get_live_frame() -> bytes:
+    global _last_frame, _last_frame_ts
+    now = time.monotonic()
+    if _last_frame and (now - _last_frame_ts) < 0.45:
+        return _last_frame
+    async with _frame_lock:
+        now = time.monotonic()
+        if _last_frame and (now - _last_frame_ts) < 0.45:
+            return _last_frame
+        if _active_page and not _active_page.is_closed():
+            try:
+                _last_frame = await _active_page.screenshot(
+                    type="jpeg", quality=62, timeout=8000, animations="disabled"
+                )
+                _last_frame_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                pass
+    return _last_frame
+
+
+async def _send_http(writer: asyncio.StreamWriter, status: str, ctype: str, body: bytes) -> None:
+    hdr = (
+        f"HTTP/1.1 {status}\r\n"
+        f"Content-Type: {ctype}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+    writer.write(hdr + body)
+    await writer.drain()
+
+
+async def _handle_live_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+    except Exception:  # noqa: BLE001
+        writer.close()
+        return
+    try:
+        lines = raw_head.decode("latin-1", errors="ignore").split("\r\n")
+        req_line = lines[0].split(" ")
+        method = req_line[0].upper() if req_line else "GET"
+        path = (req_line[1] if len(req_line) > 1 else "/").split("?", 1)[0]
+        clen = 0
+        for ln in lines[1:]:
+            if ln.lower().startswith("content-length:"):
+                try:
+                    clen = min(int(ln.split(":", 1)[1].strip()), 65536)
+                except ValueError:
+                    clen = 0
+        body = b""
+        if clen > 0:
+            body = await asyncio.wait_for(reader.readexactly(clen), timeout=5.0)
+
+        if method == "GET" and path in ("/", "/index.html"):
+            await _send_http(writer, "200 OK", "text/html; charset=utf-8", LIVE_HTML.encode("utf-8"))
+        elif method == "GET" and path == "/frame.jpg":
+            frame = await _get_live_frame()
+            if frame:
+                await _send_http(writer, "200 OK", "image/jpeg", frame)
+            else:
+                await _send_http(writer, "503 Service Unavailable", "text/plain", b"No frame yet")
+        elif method == "GET" and path == "/status":
+            cur_url = ""
+            if _active_page and not _active_page.is_closed():
+                cur_url = _active_page.url
+            payload = json.dumps({
+                "url": cur_url,
+                "status": _live_status,
+                "viewport": [br.VIEWPORT["width"], br.VIEWPORT["height"]],
+            }).encode("utf-8")
+            await _send_http(writer, "200 OK", "application/json", payload)
+        elif method == "POST":
+            data = json.loads(body.decode("utf-8", errors="ignore") or "{}")
+            page = _active_page
+            if page and not page.is_closed():
+                if path == "/click":
+                    await page.mouse.click(float(data.get("x", 0)), float(data.get("y", 0)))
+                elif path == "/type":
+                    t = str(data.get("text") or "")
+                    if t:
+                        await page.keyboard.type(t, delay=15)
+                    if data.get("enter"):
+                        await page.keyboard.press("Enter")
+                elif path == "/key":
+                    k = str(data.get("key") or "Enter")
+                    await page.keyboard.press(k)
+                elif path == "/goto":
+                    u = str(data.get("url") or "").strip()
+                    if u:
+                        await page.goto(u, wait_until="domcontentloaded", timeout=25000)
+                elif path == "/scroll":
+                    dy = int(data.get("dy", 400))
+                    await page.mouse.wheel(0, dy)
+                elif path == "/nav":
+                    cmd = str(data.get("cmd") or "")
+                    if cmd == "back":
+                        await page.go_back(timeout=15000)
+                    elif cmd == "reload":
+                        await page.reload(wait_until="domcontentloaded", timeout=25000)
+            await _send_http(writer, "200 OK", "application/json", b'{"ok":true}')
+        else:
+            await _send_http(writer, "404 Not Found", "text/plain", b"Not Found")
+    except Exception:  # noqa: BLE001
+        try:
+            await _send_http(writer, "500 Internal Server Error", "text/plain", b"Error")
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def ensure_live_view(pw: Playwright, headless: bool = True) -> tuple[str, str]:
+    """Start (or reuse) the live preview server and return (local_url, lan_url)."""
+    global _live_server, _live_port
+    await ensure_page(pw, headless=headless)
+    if _live_server is None:
+        for port in range(8765, 8780):
+            try:
+                _live_server = await asyncio.start_server(_handle_live_client, "0.0.0.0", port)
+                _live_port = port
+                break
+            except OSError:
+                continue
+        if _live_server is None:
+            raise RuntimeError("Could not bind a local port for Live View (8765-8779 busy).")
+    local_url = f"http://127.0.0.1:{_live_port}"
+    ip = _lan_ip()
+    lan_url = f"http://{ip}:{_live_port}" if ip and not ip.startswith("127.") else ""
+    return local_url, lan_url
+
 # ---------------------------------------------------------------- interactive AI runner (never auto-cancels)
 
-PB_SYSTEM_PROMPT = """You control the user's personal persistent Chromium browser (which keeps Gmail & site logins).
-You receive the user's goal/recipe, recent history, a compact list of visible interactive elements (with numeric `id`), and a screenshot.
+PB_SYSTEM_PROMPT = """You are the Boss's all-purpose personal browser assistant controlling a persistent Chromium browser (with Gmail and other websites).
+You can perform ANY task the Boss asks — not just Gmail: reading/sending/searching emails, browsing any website, researching/checking live info on Google, filling forms, managing accounts, or following saved recipes.
+You understand natural Bengali, Banglish, and English instructions. Reply in `ask` and `done` using the same language the Boss used.
+
+You receive the Boss's goal/recipe, recent history, a compact list of visible interactive elements (with numeric `id`), visible page text, and a screenshot.
 
 Return ONLY valid JSON:
 {
   "thought": "brief reasoning",
   "actions": [
-    {"action": "click|type|select|press|goto|wait|ask|done", "id": 12, "value": "...", "secret": false, "desc": "short label"}
+    {"action": "click|type|select|press|goto|scroll|back|wait|ask|done", "id": 12, "value": "...", "secret": false, "desc": "short label"}
   ]
 }
 
 Rules:
-- Use `goto` with `"value": "https://..."` to navigate to a URL.
+- Use `goto` with `"value": "https://..."` to open any website (e.g. `https://mail.google.com/`, `https://www.google.com/`, etc.).
 - Use `click`, `type`, `select` with the element's numeric `id` from the snapshot.
 - Use `press` with `"value": "Enter"` (or `"Tab"`, `"Escape"`).
+- Use `scroll` with `"value": "down"` or `"up"` to see more of a long page.
+- Use `back` to go back to the previous page.
 - Use `wait` with `"seconds": 3` when a page is loading.
-- Use `ask` whenever you need ANY input from the user (email address, password, 2FA/OTP code, phone prompt confirmation like "Tap Yes on your phone with number 42", captcha help, or a decision). Set `"secret": true` for passwords or sensitive codes so Telegram deletes the user's reply automatically. Put a clear question in `"value"`.
-- NEVER give up or invent passwords/codes. If something is blocked, unclear, or shows an error, use `ask` to explain the exact problem to the Boss and ask what to do.
-- When you believe the user's goal is achieved, return `[{"action": "done", "value": "short summary of what was accomplished"}]` so the bot can show the screenshot to the Boss and confirm whether more steps are needed.
+- Use `ask` whenever you need ANY input from the Boss (email, password, 2FA/OTP code, captcha, or a decision). Set `"secret": true` for passwords or sensitive codes so Telegram deletes the reply automatically.
+- NEVER give up or invent passwords/codes/facts. If something is blocked, unclear, or shows an error, use `ask` to explain the exact problem and ask the Boss what to do.
+- When the Boss's request is complete (or you found the full answer they asked for), return `[{"action": "done", "value": "clear, complete answer/summary in the Boss's language"}]` so the bot shows the screenshot & answer to the Boss and asks if anything else is needed.
 - Execute at most 1-3 safe actions per turn; stop immediately after clicking Next/Sign in/Submit or calling `ask`.
 """
 
@@ -636,6 +929,8 @@ class PersonalBrowserJob:
                         gemini.image_part(gb),
                     ]
 
+            global _live_status
+            _live_status = f"Step {step_num}: Analyzing page…"
             await self.progress(f"🤖 Step {step_num}: Analyzing page…")
             try:
                 decision = await self._think(parts)
@@ -711,6 +1006,29 @@ class PersonalBrowserJob:
                             err_shot,
                         )
                         self.history.append(f"Boss after goto error: {extra}")
+                    break
+
+                if action == "scroll":
+                    direction = (val or "down").lower().strip()
+                    dy = -550 if direction == "up" else 550
+                    await self.progress(f"📜 Scrolling {direction}…")
+                    try:
+                        await page.mouse.wheel(0, dy)
+                        await asyncio.sleep(0.7)
+                        self.history.append(f"Scrolled {direction}")
+                        self.recorded_steps.append({"action": "scroll", "value": direction, "desc": desc})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+
+                if action == "back":
+                    await self.progress("⬅️ Going back…")
+                    try:
+                        await page.go_back(timeout=15000)
+                        await br.settle(page)
+                        self.history.append("Went back")
+                    except Exception:  # noqa: BLE001
+                        pass
                     break
 
                 if action == "wait":

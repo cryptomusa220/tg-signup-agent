@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.7"
+VERSION = "5.8"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -2696,7 +2696,7 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
 # ---------------------------------------------------------------- personal browser (isolated)
 
 def kb_pb_job():
-    return M([[B("⛔ Stop Task", callback_data="pb:stop")]])
+    return M([[B("📺 Live View", callback_data="pb:live"), B("⛔ Stop Task", callback_data="pb:stop")]])
 
 
 async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = True):
@@ -2722,7 +2722,8 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
     ]
     rows = [
         [B("➕ Add Gmail Account", callback_data="pb:add_gmail"), B("🍪 Import Cookies", callback_data="pb:cookies")],
-        [B("💬 Run Command / Recipe", callback_data="pb:run"), B("📸 Screenshot", callback_data="pb:shot")],
+        [B("💬 Run Command / Recipe", callback_data="pb:run")],
+        [B("📺 Live View", callback_data="pb:live"), B("📸 Screenshot", callback_data="pb:shot")],
         [B("📚 My Browser Recipes", callback_data="pb:rec:menu")],
         [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
         [B("🗑 Reset Profile", callback_data="pb:reset_ask"), B("◀️ Main Menu", callback_data="menu")],
@@ -2958,16 +2959,24 @@ async def run_pb_job(
     chat_id = pb_job["chat_id"]
     title = (recipe.get("name") if recipe else None) or goal[:45]
     await clear_screen(bot, chat_id)
+    live_note = ""
+    try:
+        l_url, _ = await pb.ensure_live_view(app.bot_data["pw"], headless=HEADLESS)
+        live_note = f"\n📺 Live View: <code>{esc(l_url)}</code>"
+    except Exception:  # noqa: BLE001
+        pass
+    pb_job["live_note"] = live_note
     pb_job["msg"] = await bot.send_message(
         chat_id,
-        f"🖥️ <b>My Browser</b> — {esc(title)}\nStarting persistent browser…",
+        f"🖥️ <b>My Browser</b> — {esc(title)}{live_note}\nStarting persistent browser…",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_pb_job(),
     )
 
     async def progress(text: str):
         pb_job["log"] = (pb_job["log"] + [text])[-8:]
-        body = f"🖥️ <b>My Browser</b> — {esc(title)}\n\n" + "\n".join(esc(x) for x in pb_job["log"])
+        pb._live_status = text
+        body = f"🖥️ <b>My Browser</b> — {esc(title)}{pb_job.get('live_note', '')}\n\n" + "\n".join(esc(x) for x in pb_job["log"])
         try:
             await pb_job["msg"].edit_text(body, parse_mode=ParseMode.HTML, reply_markup=kb_pb_job())
         except BadRequest:
@@ -3198,6 +3207,27 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 start_url=act.get("start_url") or "",
                 recipe=act,
             )
+    elif data == "pb:live":
+        try:
+            l_url, lan_url = await pb.ensure_live_view(context.application.bot_data["pw"], headless=HEADLESS)
+            lines = [
+                "📺 <b>My Browser — Live View</b>",
+                "",
+                f"📱 Same device (Phone/PC): <code>{esc(l_url)}</code>",
+            ]
+            if lan_url:
+                lines.append(f"📶 Same Wi-Fi (Phone ↔ PC): <code>{esc(lan_url)}</code>")
+            lines += [
+                "",
+                "<i>Open the link in Chrome/Via browser to watch live AND tap/click or type directly on the screen.</i>",
+            ]
+            await update.effective_chat.send_message(
+                "\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=M([[B("🖥️ My Browser", callback_data="pb:menu")]]),
+            )
+        except Exception as e:  # noqa: BLE001
+            await reply(update, f"⚠️ Live View error: {esc(str(e)[:200])}", kind="temp")
     elif data == "pb:shot":
         await reply(update, "📸 Capturing My Browser screenshot…", kind="temp")
         shot, cur_url = await pb.take_screenshot(context.application.bot_data["pw"], headless=HEADLESS)
