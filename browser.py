@@ -90,13 +90,6 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
     return await pw.chromium.launch(**kwargs)
 
 
-async def _abort_heavy_assets(route):
-    if route.request.resource_type in ("media", "font"):
-        await route.abort()
-    else:
-        await route.continue_()
-
-
 async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
     ctx_kwargs = {
         "viewport": VIEWPORT,
@@ -113,14 +106,6 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
         ctx = await browser.new_context(**ctx_kwargs)
     page = await ctx.new_page()
     page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
-    async def _abort_media(route):
-        await route.abort()
-
-    try:
-        # Only intercept heavy font/media URLs instead of every single request (much faster!)
-        await page.route(re.compile(r"\.(woff2?|ttf|otf|eot|mp4|webm|mp3|wav|avi|mov)(\?.*)?$", re.I), _abort_media)
-    except Exception:  # noqa: BLE001
-        pass
     return page
 
 
