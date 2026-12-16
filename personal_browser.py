@@ -579,7 +579,7 @@ LIVE_HTML = r"""<!doctype html>
     <button class="sec" id="pbtn" onclick="togglePause()">⏸ Pause</button>
   </div>
   <div class="urlrow">
-    <input id="url" type="text" placeholder="https://mail.google.com/">
+    <input id="url" type="text" placeholder="Search Google or enter website (e.g. facebook.com)">
     <button onclick="goUrl()">Go</button>
   </div>
   <div class="stage">
@@ -610,8 +610,13 @@ function scr(dy){ post('/scroll', {dy}); }
 function goUrl(){
   let u = urlEl.value.trim();
   if(!u) return;
-  if(!/^https?:\/\//i.test(u)) u = 'https://' + u;
-  post('/goto', {url: u});
+  if(/^https?:\/\//i.test(u)){
+    post('/goto', {url: u});
+  } else if(!/\s/.test(u) && (u.includes('.') || /^localhost(:\d+)?/i.test(u))){
+    post('/goto', {url: 'https://' + u});
+  } else {
+    post('/goto', {url: 'https://www.google.com/search?q=' + encodeURIComponent(u)});
+  }
 }
 function sendText(enter){
   const el = document.getElementById('txt');
