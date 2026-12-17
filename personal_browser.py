@@ -946,6 +946,8 @@ You receive the Boss's goal/recipe, recent history, a compact list of visible in
 Return ONLY valid JSON:
 {
   "thought": "brief reasoning",
+  "current_step": "short label of the exact step you are doing right now (e.g. Step 4/12: Fill date of birth)",
+  "completed_step": "optional short label ONLY if a step just finished on the previous turn, else empty string",
   "actions": [
     {"action": "click|type|select|press|goto|scroll|back|wait|ask|done", "id": 12, "value": "...", "secret": false, "desc": "short label"}
   ]
@@ -960,7 +962,9 @@ Rules:
 - Use `wait` with `"seconds": 3` when a page is loading.
 - Use `ask` whenever you need ANY input from the Boss (email, password, 2FA/OTP code, captcha, or a decision). Set `"secret": true` for passwords or sensitive codes so Telegram deletes the reply automatically.
 - NEVER give up or invent passwords/codes/facts. If something is blocked, unclear, or shows an error, use `ask` to explain the exact problem and ask the Boss what to do.
-- When the Boss's request is complete (or you found the full answer they asked for), return `[{"action": "done", "value": "clear, complete answer/summary in the Boss's language"}]` so the bot shows the screenshot & answer to the Boss and asks if anything else is needed.
+- Read the ENTIRE goal/recipe carefully and track your progress using `current_step` and `completed_step` so you NEVER skip or repeat steps.
+- STRICT ERROR CHECK: Before calling `done`, carefully inspect the screenshot and PAGE TEXT for ANY red error text, validation error, invalid code/input warning, or failure banner. If ANY error is visible, NEVER call `done` — use `ask` to tell the Boss the exact error and ask how to fix it.
+- When the Boss's request is genuinely complete with no errors (or you found the full answer they asked for), return `[{"action": "done", "value": "clear, complete answer/summary in the Boss's language"}]` so the bot shows the screenshot & answer to the Boss and asks if anything else is needed.
 - You can batch up to 4-5 safe form actions per turn (e.g. filling multiple fields + clicking Submit) to work fast; stop immediately after clicking Next/Sign in/Submit or calling `ask`.
 - When typing into an input that already has text (or when Boss asks to clear/replace a field), use `type` — the browser automatically clears existing text (Ctrl+A + Backspace) before typing.
 - If an `URGENT LIVE CORRECTION FROM BOSS` appears, OBEY IT IMMEDIATELY as your #1 priority over any older plan or recipe.
@@ -1000,6 +1004,8 @@ class PersonalBrowserJob:
         self.inbox: list[str] = inbox if inbox is not None else []
         self.live_corrections: list[str] = []
         self.history: list[str] = []
+        self.completed_steps: list[str] = []
+        self.current_step: str = ''
         self.recorded_steps: list[dict] = []
         self.guide_images: list[bytes] = []
         if recipe and recipe.get("name"):
@@ -1125,20 +1131,27 @@ class PersonalBrowserJob:
                     prompt_lines.append("RECIPE INSTRUCTIONS:\n" + self.recipe["instructions"].strip())
                 if (self.recipe.get("ai_plan") or "").strip():
                     prompt_lines.append("RECIPE PLAN:\n" + self.recipe["ai_plan"].strip())
+            if self.completed_steps or self.current_step:
+                chk_lines = ["STEP CHECKLIST PROGRESS:"]
+                for ci, cs in enumerate(self.completed_steps[-20:], 1):
+                    chk_lines.append(f"[x] {ci}. {cs}")
+                if self.current_step:
+                    chk_lines.append(f"[>] Current: {self.current_step}")
+                prompt_lines.append("\n".join(chk_lines))
             if self.history:
-                prompt_lines.append("RECENT HISTORY:\n" + "\n".join(self.history[-12:]))
+                prompt_lines.append("RECENT HISTORY:\n" + "\n".join(self.history[-20:]))
             elems = snap.get("elements") or []
             prompt_lines.append(
-                "INTERACTIVE ELEMENTS:\n" + "\n".join(br.element_line(e) for e in elems[:110])
+                "INTERACTIVE ELEMENTS:\n" + "\n".join(br.element_line(e) for e in elems[:150])
             )
             body_txt = (snap.get("text") or "").strip()
             if body_txt:
-                prompt_lines.append("PAGE TEXT:\n" + body_txt[:1500])
+                prompt_lines.append("PAGE TEXT:\n" + body_txt[:3500])
 
             parts = [gemini.text_part("\n\n".join(prompt_lines))]
             if shot:
                 parts += [gemini.text_part("Current browser screenshot:"), gemini.image_part(shot)]
-            if self.guide_images and step_num <= 8:
+            if self.guide_images and step_num <= 20:
                 for gi, gb in enumerate(self.guide_images, 1):
                     parts += [
                         gemini.text_part(f"Marked recipe screenshot #{gi} (colored marks show target):"),
@@ -1158,6 +1171,15 @@ class PersonalBrowserJob:
                 )
                 self.history.append(f"Boss after AI error: {extra}")
                 continue
+
+            done_step = str(decision.get("completed_step") or "").strip()
+            if done_step and done_step not in self.completed_steps:
+                self.completed_steps.append(done_step[:120])
+            cur_step = str(decision.get("current_step") or "").strip()
+            if cur_step:
+                self.current_step = cur_step[:120]
+                _live_status = f"📌 {self.current_step}"
+                await self.progress(f"📌 {self.current_step}")
 
             actions = decision.get("actions")
             if not isinstance(actions, list):
