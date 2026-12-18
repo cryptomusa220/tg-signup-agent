@@ -43,6 +43,7 @@ DEFAULTS = {
     "last_referral": "",    # referral / invite code from the previous sign up
     "last_url": "",         # site link from the previous sign up
     "auto_saved_details": False,  # auto-fill saved name/dob/id_photo/referral and start right after email
+    "pc_fresh_chrome_profile": False,  # on PC, create a brand-new Chrome profile folder for every job
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
     "require_proxy": False,  # block direct Wi-Fi/mobile IP if no proxy is active
@@ -61,7 +62,7 @@ GLOBAL_KEYS = frozenset({
     "proxies", "active_proxy", "auto_switch", "require_proxy",
     "dead_proxies", "proxy_cooldowns", "proxy_fail_counts",
     "approved_users", "pending_users", "blocked_users",
-    "site_guides",
+    "site_guides", "pc_fresh_chrome_profile",
 })
 
 _CURRENT_USER: contextvars.ContextVar[int | None] = contextvars.ContextVar("tg_current_user", default=None)

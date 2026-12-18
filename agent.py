@@ -246,10 +246,11 @@ class SignupJob:
                  hint_image: bytes | None = None, proxy: dict | None = None,
                  headless: bool = True, use_recipes: bool = True, max_steps: int = 40,
                  timezone_id: str | None = None, notify_photo: PhotoFn | None = None,
-                 verify_method: str = "id_photo"):
+                 verify_method: str = "id_photo", fresh_profile: bool = False):
         self.pw, self.think, self.ask, self.progress = pw, think, ask, progress
         self.url, self.notes, self.hint = url, notes, hint_image
         self.proxy, self.headless, self.timezone_id = proxy, headless, timezone_id
+        self.fresh_profile = bool(fresh_profile)
         self.use_recipes, self.max_steps = use_recipes, max_steps
         self.data = {"email": email}
         for k, v in (data or {}).items():
@@ -1715,11 +1716,20 @@ class SignupJob:
     # ------------------------------------------------------------ entry point
 
     async def run(self) -> Result:
-        browser = await br.launch(self.pw, self.proxy, self.headless)
+        browser = await br.launch(
+            self.pw, self.proxy, self.headless,
+            fresh_profile=self.fresh_profile,
+            timezone_id=self.timezone_id,
+        )
         try:
             self.page = await br.new_page(browser, timezone_id=self.timezone_id)
             self._track_new_tabs(self.page)
-            await self.progress("🌐 Opening the site in a fresh browser")
+            open_msg = (
+                "🌐 Opening the site in a new Chrome profile"
+                if (self.fresh_profile and br._is_pc())
+                else "🌐 Opening the site in a fresh browser"
+            )
+            await self.progress(open_msg)
             await br.open_url(self.page, self.url)
 
             used_recipe = False

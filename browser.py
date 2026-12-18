@@ -6,10 +6,12 @@ when the job ends.
 """
 import asyncio
 import re
+import shutil
 import sys
+import tempfile
 from urllib.parse import urlsplit
 
-from playwright.async_api import Browser, Page, Playwright
+from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
 VIEWPORT = {"width": 1280, "height": 900}
 USER_AGENT = (
@@ -59,7 +61,39 @@ def mask_proxy(raw: str) -> str:
 
 # ---------------------------------------------------------------- launch
 
-async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> Browser:
+def _is_pc() -> bool:
+    """True on PC (Windows/macOS); False on Termux/Linux phone deployments."""
+    return not sys.platform.startswith("linux")
+
+
+class _FreshProfileBrowser:
+    """Wraps a persistent Chrome profile launched in a brand-new temp directory for a single job."""
+
+    def __init__(self, ctx: BrowserContext, profile_dir: str):
+        self.ctx = ctx
+        self.profile_dir = profile_dir
+
+    async def new_page(self) -> Page:
+        page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
+        page.set_default_timeout(15000)
+        return page
+
+    async def close(self) -> None:
+        try:
+            await self.ctx.close()
+        finally:
+            await asyncio.sleep(0.3)
+            shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+
+async def launch(
+    pw: Playwright,
+    proxy: dict | None,
+    headless: bool = True,
+    *,
+    fresh_profile: bool = False,
+    timezone_id: str | None = None,
+) -> Browser | _FreshProfileBrowser:
     args = [
         "--disable-blink-features=AutomationControlled",
         "--no-first-run",
@@ -71,7 +105,7 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
         # Prevent WebRTC from leaking the real local/Wi-Fi IP (works for both bot proxies and PC system VPN/proxy).
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
-    if sys.platform.startswith("linux"):
+    if not _is_pc():
         # Essential & much faster inside Termux proot-distro Ubuntu (ARM64)
         args.extend([
             "--no-sandbox",
@@ -87,13 +121,66 @@ async def launch(pw: Playwright, proxy: dict | None, headless: bool = True) -> B
     }
     if proxy:
         kwargs["proxy"] = proxy
+    if _is_pc():
+        # PC uses installed Google Chrome via channel="chrome" every time instead of bundled Chromium.
+        kwargs["channel"] = "chrome"
+        kwargs["ignore_default_args"] = ["--enable-automation"]
+        if fresh_profile:
+            profile_dir = tempfile.mkdtemp(prefix="tg_chrome_profile_")
+            p_kwargs = dict(kwargs)
+            p_kwargs["viewport"] = VIEWPORT
+            p_kwargs["locale"] = "en-US"
+            p_kwargs["reduced_motion"] = "reduce"
+            if headless:
+                p_kwargs["user_agent"] = USER_AGENT
+            if timezone_id:
+                p_kwargs["timezone_id"] = timezone_id
+            try:
+                try:
+                    ctx = await pw.chromium.launch_persistent_context(profile_dir, **p_kwargs)
+                except Exception:  # noqa: BLE001 - retry once without timezone_id if unrecognized
+                    if "timezone_id" in p_kwargs:
+                        p_kwargs.pop("timezone_id", None)
+                        ctx = await pw.chromium.launch_persistent_context(profile_dir, **p_kwargs)
+                    else:
+                        raise
+            except Exception as e:
+                shutil.rmtree(profile_dir, ignore_errors=True)
+                raise RuntimeError(
+                    f"Failed to launch Google Chrome (channel='chrome', new profile) on PC. "
+                    f"Make sure Google Chrome is installed. Details: {e}"
+                ) from e
+            try:
+                await ctx.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return _FreshProfileBrowser(ctx, profile_dir)
+        try:
+            return await pw.chromium.launch(**kwargs)
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to launch Google Chrome (channel='chrome') on PC. "
+                f"Make sure Google Chrome is installed. Details: {e}"
+            ) from e
     return await pw.chromium.launch(**kwargs)
 
 
-async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
+async def new_page(browser: Browser | _FreshProfileBrowser, timezone_id: str | None = None) -> Page:
+    if isinstance(browser, _FreshProfileBrowser):
+        return await browser.new_page()
+    ua = USER_AGENT
+    if _is_pc():
+        chrome_ver = (getattr(browser, "version", "") or "").strip()
+        if chrome_ver and re.match(r"^\d+\.\d+\.\d+\.\d+$", chrome_ver):
+            ua = (
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
+            )
     ctx_kwargs = {
         "viewport": VIEWPORT,
-        "user_agent": USER_AGENT,
+        "user_agent": ua,
         "locale": "en-US",
         "reduced_motion": "reduce",
     }
@@ -104,8 +191,15 @@ async def new_page(browser: Browser, timezone_id: str | None = None) -> Page:
     except Exception:  # noqa: BLE001 - fall back if a timezone ID is unrecognized
         ctx_kwargs.pop("timezone_id", None)
         ctx = await browser.new_context(**ctx_kwargs)
+    if _is_pc():
+        try:
+            await ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+        except Exception:  # noqa: BLE001
+            pass
     page = await ctx.new_page()
-    page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
+    page.set_default_timeout(30000 if not _is_pc() else 15000)
     return page
 
 
