@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.14"
+VERSION = "5.15"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -159,11 +159,13 @@ def kb_account_menu():
 
 
 def kb_system_menu():
+    pc_br = br.pc_browser_label(store.get("pc_browser"))
     fresh_prof = store.get("pc_fresh_chrome_profile")
     return M([
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📊 Status", callback_data="status")],
-        [B(f"🧩 PC Chrome New Profile: {'On' if fresh_prof else 'Off'}", callback_data="sys:pc_profile:toggle")],
+        [B(f"🌐 PC Browser: {pc_br}", callback_data="sys:pc_browser:cycle"),
+         B(f"🧩 New Profile: {'On' if fresh_prof else 'Off'}", callback_data="sys:pc_profile:toggle")],
         [B("❓ Help", callback_data="help")],
         [B("◀️ Main Menu", callback_data="menu")],
     ])
@@ -444,7 +446,8 @@ def status_text() -> str:
         f"📬 Auto Gmail OTP: {'✅ On (' + esc(s['gmail_address']) + ')' if (s.get('gmail_address') and s.get('gmail_app_password') and s.get('gmail_auto_otp', True)) else ('⏸ Off' if s.get('gmail_address') else '❌ Not set')}\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
-        f"🧩 PC Chrome New Profile: {'✅ On (new profile every run)' if s.get('pc_fresh_chrome_profile') else '⛔ Off (standard)'}\n"
+        f"🌐 PC Browser: <b>{br.pc_browser_label(s.get('pc_browser'))}</b> | "
+        f"🧩 New Profile: {'✅ On (real profile + warm-up)' if s.get('pc_fresh_chrome_profile') else '⛔ Off (standard)'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
         f"🏷 Version: {VERSION}"
     )
@@ -2629,6 +2632,7 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
             notify_photo=send_status_photo,
             verify_method=s.get("verify_method", "id_photo"),
             fresh_profile=bool(s.get("pc_fresh_chrome_profile")),
+            pc_browser=str(s.get("pc_browser") or "chrome"),
         )
         result = await agent.run()
         proxy_note = ""
@@ -3111,6 +3115,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "🧰 <b>Account &amp; Data</b>\nChoose a section below.", kb_account_menu(), edit=True)
     elif data == "menu:system":
         ud["await"] = None
+        await reply(update, "⚙️ <b>AI &amp; System</b>\nChoose a section below.", kb_system_menu(), edit=True)
+    elif data == "sys:pc_browser:cycle":
+        order = ("chrome", "brave", "edge")
+        cur = br.normalize_pc_browser(store.get("pc_browser"))
+        nxt = order[(order.index(cur) + 1) % len(order)]
+        store.set("pc_browser", nxt)
         await reply(update, "⚙️ <b>AI &amp; System</b>\nChoose a section below.", kb_system_menu(), edit=True)
     elif data == "sys:pc_profile:toggle":
         store.set("pc_fresh_chrome_profile", not store.get("pc_fresh_chrome_profile"))

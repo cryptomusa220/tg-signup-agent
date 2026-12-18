@@ -5,10 +5,14 @@ no history, no saved logins), optionally behind a proxy, and it is closed
 when the job ends.
 """
 import asyncio
+import json
+import os
+import random
 import re
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright
@@ -61,29 +65,238 @@ def mask_proxy(raw: str) -> str:
 
 # ---------------------------------------------------------------- launch
 
+PC_VIEWPORTS = (
+    {"width": 1366, "height": 768},
+    {"width": 1440, "height": 900},
+    {"width": 1536, "height": 864},
+    {"width": 1280, "height": 800},
+    {"width": 1360, "height": 768},
+)
+_WARMUP_SITES = (
+    "https://www.wikipedia.org/",
+    "https://www.google.com/",
+    "https://www.bing.com/",
+)
+_PROFILE_NAMES = ("Person 1", "Personal", "Work", "Main", "Home", "Default")
+
+
 def _is_pc() -> bool:
     """True on PC (Windows/macOS); False on Termux/Linux phone deployments."""
     return not sys.platform.startswith("linux")
 
 
-class _FreshProfileBrowser:
-    """Wraps a persistent Chrome profile launched in a brand-new temp directory for a single job."""
+def normalize_pc_browser(name: str | None) -> str:
+    n = str(name or "chrome").strip().lower()
+    return n if n in ("chrome", "brave", "edge") else "chrome"
 
-    def __init__(self, ctx: BrowserContext, profile_dir: str):
+
+def pc_browser_label(name: str | None) -> str:
+    return {"chrome": "Chrome", "brave": "Brave", "edge": "Edge"}[normalize_pc_browser(name)]
+
+
+def _find_brave_executable() -> str | None:
+    env_path = os.getenv("BRAVE_PATH", "").strip().strip('"')
+    if env_path and Path(env_path).is_file():
+        return env_path
+    candidates = []
+    if sys.platform == "win32":
+        for raw in (
+            r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%LocalAppData%\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ):
+            candidates.append(os.path.expandvars(raw))
+    elif sys.platform == "darwin":
+        candidates.append("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")
+    for p in candidates:
+        if p and Path(p).is_file():
+            return p
+    for cmd in ("brave", "brave-browser", "brave.exe"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def _seed_profile_dir(profile_dir: str, viewport: dict) -> None:
+    """Pre-seed realistic Chrome/Brave/Edge preferences so a new profile does not look empty/first-run."""
+    default_dir = Path(profile_dir) / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    prefs = {
+        "profile": {
+            "name": random.choice(_PROFILE_NAMES),
+            "exit_type": "Normal",
+            "exited_cleanly": True,
+            "default_content_setting_values": {"notifications": 2},
+        },
+        "browser": {
+            "has_seen_welcome_page": True,
+            "check_default_browser": False,
+            "window_placement": {
+                "left": random.randint(20, 90),
+                "top": random.randint(15, 60),
+                "right": viewport["width"] + 90,
+                "bottom": viewport["height"] + 80,
+                "maximized": False,
+            },
+        },
+        "intl": {
+            "accept_languages": "en-US,en",
+        },
+        "credentials_enable_service": False,
+        "password_manager_enabled": False,
+        "session": {
+            "restore_on_startup": 5,
+        },
+        "autofill": {
+            "profile_enabled": True,
+        },
+    }
+    try:
+        (default_dir / "Preferences").write_text(
+            json.dumps(prefs, ensure_ascii=False), encoding="utf-8"
+        )
+        (Path(profile_dir) / "First Run").write_text("", encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _build_stealth_init_script(viewport: dict, hw_concurrency: int, device_mem: int) -> str:
+    w = int(viewport.get("width", 1366))
+    h = int(viewport.get("height", 768))
+    return f"""
+(() => {{
+  try {{
+    Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
+  }} catch (e) {{}}
+  try {{
+    Object.defineProperty(navigator, 'languages', {{ get: () => ['en-US', 'en'] }});
+  }} catch (e) {{}}
+  try {{
+    Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hw_concurrency} }});
+  }} catch (e) {{}}
+  try {{
+    Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {device_mem} }});
+  }} catch (e) {{}}
+  try {{
+    if (!window.chrome) window.chrome = {{}};
+    if (!window.chrome.runtime) {{
+      window.chrome.runtime = {{
+        connect: () => {{}},
+        sendMessage: () => {{}},
+      }};
+    }}
+    if (!window.chrome.app) {{
+      window.chrome.app = {{ isInstalled: false }};
+    }}
+  }} catch (e) {{}}
+  try {{
+    if (!navigator.plugins || navigator.plugins.length === 0) {{
+      const fakePlugins = [
+        {{ name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
+        {{ name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
+        {{ name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }},
+      ];
+      Object.defineProperty(navigator, 'plugins', {{ get: () => fakePlugins }});
+    }}
+  }} catch (e) {{}}
+  try {{
+    if (window.outerWidth === 0) {{
+      Object.defineProperty(window, 'outerWidth', {{ get: () => {w} }});
+    }}
+    if (window.outerHeight === 0) {{
+      Object.defineProperty(window, 'outerHeight', {{ get: () => {h} }});
+    }}
+  }} catch (e) {{}}
+  try {{
+    const origQuery = window.navigator.permissions && window.navigator.permissions.query;
+    if (origQuery) {{
+      window.navigator.permissions.query = (params) => (
+        params && params.name === 'notifications'
+          ? Promise.resolve({{ state: Notification.permission }})
+          : origQuery.call(window.navigator.permissions, params)
+      );
+    }}
+  }} catch (e) {{}}
+}})();
+"""
+
+
+async def _fix_headless_ua(page: Page) -> None:
+    """In headless mode on PC, strip 'HeadlessChrome' while keeping the real browser's exact version."""
+    try:
+        ua = await page.evaluate("() => navigator.userAgent")
+        if isinstance(ua, str) and "HeadlessChrome/" in ua:
+            clean_ua = ua.replace("HeadlessChrome/", "Chrome/")
+            cdp = await page.context.new_cdp_session(page)
+            await cdp.send("Emulation.setUserAgentOverride", {
+                "userAgent": clean_ua,
+                "acceptLanguage": "en-US,en;q=0.9",
+                "platform": "Win32" if sys.platform == "win32" else "MacIntel",
+            })
+            await cdp.detach()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def warmup_profile(page: Page) -> None:
+    """Brief natural browsing warm-up so a fresh PC profile has real history/cache/cookies before target site."""
+    if not _is_pc():
+        return
+    site = random.choice(_WARMUP_SITES)
+    try:
+        await page.goto(site, wait_until="domcontentloaded", timeout=6000)
+        await asyncio.sleep(random.uniform(0.5, 1.0))
+        try:
+            await page.mouse.move(random.randint(180, 520), random.randint(140, 380), steps=6)
+            await page.mouse.wheel(0, random.randint(120, 320))
+            await asyncio.sleep(random.uniform(0.3, 0.6))
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001 - warm-up must never block or fail a signup job
+        pass
+
+
+class _FreshProfileBrowser:
+    """Wraps a persistent PC browser profile launched in a brand-new temp directory for a single job."""
+
+    def __init__(self, ctx: BrowserContext, profile_dir: str, headless: bool):
         self.ctx = ctx
         self.profile_dir = profile_dir
+        self.headless = headless
 
     async def new_page(self) -> Page:
         page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
         page.set_default_timeout(15000)
+        if self.headless:
+            await _fix_headless_ua(page)
         return page
 
     async def close(self) -> None:
         try:
             await self.ctx.close()
         finally:
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.35)
             shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+
+def _apply_pc_browser_target(kwargs: dict, pc_browser: str) -> str:
+    """Configure Playwright launch kwargs for Chrome, Brave, or Edge on PC. Returns human label."""
+    choice = normalize_pc_browser(pc_browser)
+    if choice == "brave":
+        exe = _find_brave_executable()
+        if not exe:
+            raise RuntimeError(
+                "Brave Browser was not found on this PC. "
+                "Install Brave Browser (or set BRAVE_PATH in .env) or switch PC Browser to Chrome/Edge."
+            )
+        kwargs["executable_path"] = exe
+        return "Brave"
+    if choice == "edge":
+        kwargs["channel"] = "msedge"
+        return "Edge"
+    kwargs["channel"] = "chrome"
+    return "Chrome"
 
 
 async def launch(
@@ -93,14 +306,14 @@ async def launch(
     *,
     fresh_profile: bool = False,
     timezone_id: str | None = None,
+    pc_browser: str = "chrome",
 ) -> Browser | _FreshProfileBrowser:
     args = [
         "--disable-blink-features=AutomationControlled",
         "--no-first-run",
-        "--disable-extensions",
+        "--no-default-browser-check",
         "--disable-background-networking",
         "--disable-sync",
-        "--disable-default-apps",
         "--mute-audio",
         # Prevent WebRTC from leaking the real local/Wi-Fi IP (works for both bot proxies and PC system VPN/proxy).
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -108,6 +321,8 @@ async def launch(
     if not _is_pc():
         # Essential & much faster inside Termux proot-distro Ubuntu (ARM64)
         args.extend([
+            "--disable-extensions",
+            "--disable-default-apps",
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
@@ -122,17 +337,18 @@ async def launch(
     if proxy:
         kwargs["proxy"] = proxy
     if _is_pc():
-        # PC uses installed Google Chrome via channel="chrome" every time instead of bundled Chromium.
-        kwargs["channel"] = "chrome"
+        label = _apply_pc_browser_target(kwargs, pc_browser)
         kwargs["ignore_default_args"] = ["--enable-automation"]
         if fresh_profile:
-            profile_dir = tempfile.mkdtemp(prefix="tg_chrome_profile_")
+            viewport = dict(random.choice(PC_VIEWPORTS))
+            hw = random.choice((4, 8, 12))
+            mem = random.choice((8, 16))
+            profile_dir = tempfile.mkdtemp(prefix=f"tg_{normalize_pc_browser(pc_browser)}_profile_")
+            _seed_profile_dir(profile_dir, viewport)
             p_kwargs = dict(kwargs)
-            p_kwargs["viewport"] = VIEWPORT
+            p_kwargs["viewport"] = viewport
             p_kwargs["locale"] = "en-US"
-            p_kwargs["reduced_motion"] = "reduce"
-            if headless:
-                p_kwargs["user_agent"] = USER_AGENT
+            p_kwargs["reduced_motion"] = "no-preference"
             if timezone_id:
                 p_kwargs["timezone_id"] = timezone_id
             try:
@@ -147,22 +363,20 @@ async def launch(
             except Exception as e:
                 shutil.rmtree(profile_dir, ignore_errors=True)
                 raise RuntimeError(
-                    f"Failed to launch Google Chrome (channel='chrome', new profile) on PC. "
-                    f"Make sure Google Chrome is installed. Details: {e}"
+                    f"Failed to launch {label} (new profile) on PC. "
+                    f"Make sure {label} is installed. Details: {e}"
                 ) from e
             try:
-                await ctx.add_init_script(
-                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                )
+                await ctx.add_init_script(_build_stealth_init_script(viewport, hw, mem))
             except Exception:  # noqa: BLE001
                 pass
-            return _FreshProfileBrowser(ctx, profile_dir)
+            return _FreshProfileBrowser(ctx, profile_dir, headless=headless)
         try:
             return await pw.chromium.launch(**kwargs)
         except Exception as e:
             raise RuntimeError(
-                f"Failed to launch Google Chrome (channel='chrome') on PC. "
-                f"Make sure Google Chrome is installed. Details: {e}"
+                f"Failed to launch {label} on PC. "
+                f"Make sure {label} is installed. Details: {e}"
             ) from e
     return await pw.chromium.launch(**kwargs)
 
@@ -171,7 +385,9 @@ async def new_page(browser: Browser | _FreshProfileBrowser, timezone_id: str | N
     if isinstance(browser, _FreshProfileBrowser):
         return await browser.new_page()
     ua = USER_AGENT
+    viewport = VIEWPORT
     if _is_pc():
+        viewport = dict(random.choice(PC_VIEWPORTS))
         chrome_ver = (getattr(browser, "version", "") or "").strip()
         if chrome_ver and re.match(r"^\d+\.\d+\.\d+\.\d+$", chrome_ver):
             ua = (
@@ -179,10 +395,10 @@ async def new_page(browser: Browser | _FreshProfileBrowser, timezone_id: str | N
                 f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
             )
     ctx_kwargs = {
-        "viewport": VIEWPORT,
+        "viewport": viewport,
         "user_agent": ua,
         "locale": "en-US",
-        "reduced_motion": "reduce",
+        "reduced_motion": "no-preference" if _is_pc() else "reduce",
     }
     if timezone_id:
         ctx_kwargs["timezone_id"] = timezone_id
@@ -194,14 +410,13 @@ async def new_page(browser: Browser | _FreshProfileBrowser, timezone_id: str | N
     if _is_pc():
         try:
             await ctx.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                _build_stealth_init_script(viewport, random.choice((4, 8, 12)), random.choice((8, 16)))
             )
         except Exception:  # noqa: BLE001
             pass
     page = await ctx.new_page()
     page.set_default_timeout(30000 if not _is_pc() else 15000)
     return page
-
 
 IP_SERVICES = ("https://ipinfo.io/json", "http://ip-api.com/json",
                "https://api.ipify.org?format=json", "http://api.ipify.org?format=json")
