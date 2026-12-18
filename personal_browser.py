@@ -465,6 +465,22 @@ async def ensure_page(pw: Playwright, headless: bool = True) -> Page:
         return _active_page
 
 
+async def open_signup_tab(pw: Playwright, headless: bool = True) -> Page:
+    """Open (or reuse a blank) tab inside My Browser for a Sign Up job without closing My Browser afterwards."""
+    global _active_page, _cdp_session
+    page = await ensure_page(pw, headless=headless)
+    try:
+        cur_url = (page.url or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        cur_url = ""
+    if _active_ctx is not None and cur_url and cur_url not in ("about:blank", "chrome://newtab/", "edge://newtab/"):
+        page = await _active_ctx.new_page()
+        _active_page = page
+        _cdp_session = None
+    page.set_default_timeout(30000 if sys.platform.startswith("linux") else 15000)
+    return page
+
+
 async def stop_live_view() -> None:
     global _live_server, _live_port
     if _live_server is not None:

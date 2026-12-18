@@ -37,7 +37,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "5.15"
+VERSION = "5.16"
 OWNER_NAME = "—͞Tᴍ Mᴜsᴀ"
 OWNER_USERNAME = "tmmusa73"
 OWNER_URL = "https://t.me/tmmusa73"
@@ -175,7 +175,9 @@ def kb_back():
     return M([[B("◀️ Main Menu", callback_data="menu")]])
 
 
-def kb_job():
+def kb_job(use_pb: bool = False):
+    if use_pb:
+        return M([[B("📺 Live View", callback_data="pb:live"), B("⛔ Cancel Sign Up", callback_data="job:cancel")]])
     return M([[B("⛔ Cancel Sign Up", callback_data="job:cancel")]])
 
 
@@ -575,11 +577,15 @@ HELP = (
 
 # ---------------------------------------------------------------- Gemini with fallback
 
-def make_think(progress):
+def make_think(progress, use_pb: bool = False):
     async def think(system, parts):
-        s = store.load()
-        key = s["gemini_api_key"]
-        models = [m for m in (s["main_model"], s["backup_model"]) if m]
+        if use_pb:
+            key, main_m, back_m = pb.effective_ai_config()
+            models = [m for m in (main_m, back_m) if m]
+        else:
+            s = store.load()
+            key = s["gemini_api_key"]
+            models = [m for m in (s["main_model"], s["backup_model"]) if m]
         last = None
         for i, model in enumerate(models):
             for attempt in range(3):
@@ -1846,18 +1852,31 @@ async def _handle_emails_input(update, context, raw_text: str, mode: str):
 
 # ---------------------------------------------------------------- sign up flow
 
-async def start_signup_flow(update, context, url: str | None = None, loop_count: int | None = None):
+async def start_signup_flow(update, context, url: str | None = None, loop_count: int | None = None, use_pb: bool = False):
     job = context.application.bot_data.get("job")
     if job and not job["task"].done():
         await reply(update, "⏳ A sign up is already running. Please wait for it to finish, or /cancel", kind="temp")
         return
+    if use_pb:
+        pb_job = context.application.bot_data.get("pb_job")
+        if pb_job and not pb_job["task"].done():
+            await reply(update, "⏳ A My Browser task is already running. Stop it first before starting Sign Up.", kind="temp")
+            return
     s = store.load()
-    if not s["gemini_api_key"] or not s["main_model"]:
-        await reply(update, "⚠️ Please set your Gemini API key and main model first.",
-                    M([[B("🔑 API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")]]))
-        return
+    if use_pb:
+        eff_key, eff_main, _ = pb.effective_ai_config()
+        if not eff_key or not eff_main:
+            await reply(update, "⚠️ Please set a Gemini API key and main model first.",
+                        M([[B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")]]))
+            return
+    else:
+        if not s["gemini_api_key"] or not s["main_model"]:
+            await reply(update, "⚠️ Please set your Gemini API key and main model first.",
+                        M([[B("🔑 API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")]]))
+            return
     if loop_count is None:
         context.user_data["su_pending_url"] = url
+        context.user_data["su_pending_use_pb"] = bool(use_pb)
         context.user_data["await"] = "su_loop_count"
         unused_cnt = store.email_stats().get("unused", 0) if s.get("use_backup_emails", True) else 0
         extra = (
@@ -1865,11 +1884,17 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
             if s.get("use_backup_emails", True)
             else "\n<i>Note: Backup Emails is Off (for >1 runs, turn Backup Emails On).</i>"
         )
+        mode_head = "🖥️ <b>My Browser — New Sign Up</b>\n" if use_pb else ""
+        mode_note = (
+            "<i>Runs directly inside My Browser (with Live View) and keeps your browser open afterwards.</i>"
+            if use_pb
+            else "<i>Each run finishes (completed or error), closes the browser, and automatically starts the next with a new email.</i>"
+        )
         await reply(
             update,
-            "🔁 <b>How many times should New Sign Up run?</b>\n\n"
+            f"{mode_head}🔁 <b>How many times should New Sign Up run?</b>\n\n"
             "Tap a number below or type any count (e.g. <code>20</code>).\n"
-            "<i>Each run finishes (completed or error), closes the browser, and automatically starts the next with a new email.</i>"
+            + mode_note
             + extra,
             M([
                 [B("1️⃣ 1 Time", callback_data="su:loop:1"), B("5️⃣ 5 Times", callback_data="su:loop:5")],
@@ -1883,6 +1908,7 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
     if loop_count > 1 and not s.get("use_backup_emails", True):
         context.user_data["su_pending_url"] = url
         context.user_data["su_pending_loop"] = loop_count
+        context.user_data["su_pending_use_pb"] = bool(use_pb)
         await reply(
             update,
             f"⚠️ <b>Backup Emails is Off</b>\n\nTo run <b>{loop_count} times</b> automatically, Backup Emails must be <b>On</b>.",
@@ -1896,6 +1922,7 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
         return
     context.user_data.pop("su_pending_url", None)
     context.user_data.pop("su_pending_loop", None)
+    context.user_data.pop("su_pending_use_pb", None)
     act_rec = store.get_active_recipe() if s.get("use_recipes", True) else None
     rec_dom = (act_rec or {}).get("domain", "")
     rec_fields = _recipe_req_fields(act_rec)
@@ -1905,6 +1932,7 @@ async def start_signup_flow(update, context, url: str | None = None, loop_count:
     context.user_data["su"] = {
         "url": None, "email": None, "notes": [], "data": {}, "hint": None,
         "loop_total": loop_count, "recipe_domain": rec_dom, "required_fields": rec_fields,
+        "use_pb": bool(use_pb),
     }
     if url:
         store.set("last_url", url)
@@ -2490,6 +2518,7 @@ async def run_loop_jobs(app: Application, chat_id: int, first_su: dict, loop_tot
                     "data": d_next,
                     "hint": template_hint,
                     "loop_total": loop_total,
+                    "use_pb": bool(first_su.get("use_pb")),
                 }
 
             cur_job = {
@@ -2521,25 +2550,28 @@ async def run_loop_jobs(app: Application, chat_id: int, first_su: dict, loop_tot
     )
     if stop_reason:
         summary += f"\nℹ️ {esc(stop_reason)}"
-    await bot.send_message(chat_id, summary, parse_mode=ParseMode.HTML, reply_markup=kb_main(chat_id))
+    end_kb = M([[B("🚀 New Sign Up (My Browser)", callback_data="pb:su:new")], [B("🖥️ My Browser", callback_data="pb:menu"), B("◀️ Main Menu", callback_data="menu")]]) if first_su.get("use_pb") else kb_main(chat_id)
+    await bot.send_message(chat_id, summary, parse_mode=ParseMode.HTML, reply_markup=end_kb)
 
 
 async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, run_total: int = 1) -> str:
     bot = app.bot
     chat_id = job["chat_id"]
     domain = domain_of(su["url"])
+    use_pb = bool(su.get("use_pb"))
     run_tag = f" ({run_index}/{run_total})" if run_total > 1 else ""
+    pb_tag = " [My Browser]" if use_pb else ""
     await clear_screen(bot, chat_id)
     job["msg"] = await bot.send_message(
-        chat_id, f"🚀 Starting sign up{run_tag} on {esc(domain)}…\n📧 <code>{esc(su['email'])}</code>",
-        parse_mode=ParseMode.HTML, reply_markup=kb_job()
+        chat_id, f"🚀 Starting sign up{pb_tag}{run_tag} on {esc(domain)}…\n📧 <code>{esc(su['email'])}</code>",
+        parse_mode=ParseMode.HTML, reply_markup=kb_job(use_pb)
     )
 
     async def progress(text: str):
         job["log"] = (job["log"] + [text])[-8:]
-        body = f"🚀 <b>{esc(domain)}{esc(run_tag)}</b>\n\n" + "\n".join(esc(x) for x in job["log"])
+        body = f"🚀 <b>{esc(domain)}{esc(pb_tag)}{esc(run_tag)}</b>\n\n" + "\n".join(esc(x) for x in job["log"])
         try:
-            await job["msg"].edit_text(body, parse_mode=ParseMode.HTML, reply_markup=kb_job())
+            await job["msg"].edit_text(body, parse_mode=ParseMode.HTML, reply_markup=kb_job(use_pb))
         except BadRequest:
             pass
         except Exception:  # noqa: BLE001 - progress is best effort
@@ -2576,7 +2608,7 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
         else:
             prompt_text = f"❓ {esc(q_str)}{note}"
         m = await bot.send_message(chat_id, prompt_text, parse_mode=ParseMode.HTML,
-                                   reply_markup=kb_job())
+                                   reply_markup=kb_job(use_pb))
         job.setdefault("ask_ids", []).append(m.message_id)
         try:
             return await asyncio.wait_for(fut, ANSWER_TIMEOUT)
@@ -2587,34 +2619,37 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
 
     used_proxy_raw = None
     try:
-        await progress("🌐 Checking connection")
-        try:
-            raw, proxy, info, removed = await pick_working_proxy(app.bot_data["pw"], progress)
-        except RuntimeError as e:
-            await bot.send_message(chat_id, f"❌ {esc(e)}", parse_mode=ParseMode.HTML,
-                                   reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
-            return "stop_loop"
-        if removed:
-            await notify_removed(bot, [chat_id], removed, "dead or non-US before sign up")
-        direct_info = None
-        if proxy:
-            num = store.get("proxies").index(raw) + 1
-            where = ", ".join(x for x in ((info or {}).get("city"), (info or {}).get("country")) if x)
-            await progress(f"🌐 Using proxy {num}: IP {(info or {}).get('ip', '?')}" + (f" ({where})" if where else ""))
-            used_proxy_raw = raw
+        proxy, info, direct_info = None, None, None
+        if use_pb:
+            await progress("🖥️ Connecting to My Browser session")
         else:
+            await progress("🌐 Checking connection")
             try:
-                direct_info = await br.check_ip(app.bot_data["pw"], None, timeout_ms=8000)
-            except Exception:  # noqa: BLE001
-                direct_info = None
-            if direct_info and direct_info.get("ip"):
-                where = ", ".join(x for x in (direct_info.get("city"), direct_info.get("country")) if x)
-                await progress(
-                    f"🏠 Direct connection: IP {direct_info.get('ip')}"
-                    + (f" ({where})" if where else "")
-                )
+                raw, proxy, info, removed = await pick_working_proxy(app.bot_data["pw"], progress)
+            except RuntimeError as e:
+                await bot.send_message(chat_id, f"❌ {esc(e)}", parse_mode=ParseMode.HTML,
+                                       reply_markup=M([[B("🌐 Proxy Menu", callback_data="proxy:menu")]]))
+                return "stop_loop"
+            if removed:
+                await notify_removed(bot, [chat_id], removed, "dead or non-US before sign up")
+            if proxy:
+                num = store.get("proxies").index(raw) + 1
+                where = ", ".join(x for x in ((info or {}).get("city"), (info or {}).get("country")) if x)
+                await progress(f"🌐 Using proxy {num}: IP {(info or {}).get('ip', '?')}" + (f" ({where})" if where else ""))
+                used_proxy_raw = raw
             else:
-                await progress("🏠 Using direct connection (no proxy selected)")
+                try:
+                    direct_info = await br.check_ip(app.bot_data["pw"], None, timeout_ms=8000)
+                except Exception:  # noqa: BLE001
+                    direct_info = None
+                if direct_info and direct_info.get("ip"):
+                    where = ", ".join(x for x in (direct_info.get("city"), direct_info.get("country")) if x)
+                    await progress(
+                        f"🏠 Direct connection: IP {direct_info.get('ip')}"
+                        + (f" ({where})" if where else "")
+                    )
+                else:
+                    await progress("🏠 Using direct connection (no proxy selected)")
         s = store.load()
         async def send_status_photo(photo_bytes: bytes, caption: str):
             try:
@@ -2624,7 +2659,7 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
 
         tz_id = (info or {}).get("timezone") if proxy else (direct_info or {}).get("timezone")
         agent = SignupJob(
-            app.bot_data["pw"], make_think(progress), ask, progress,
+            app.bot_data["pw"], make_think(progress, use_pb=use_pb), ask, progress,
             url=su["url"], email=su["email"], data=su["data"], notes=" / ".join(su["notes"]),
             hint_image=su["hint"], proxy=proxy, headless=HEADLESS,
             use_recipes=s["use_recipes"], max_steps=MAX_STEPS,
@@ -2633,6 +2668,7 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
             verify_method=s.get("verify_method", "id_photo"),
             fresh_profile=bool(s.get("pc_fresh_chrome_profile")),
             pc_browser=str(s.get("pc_browser") or "chrome"),
+            use_pb=use_pb,
         )
         result = await agent.run()
         proxy_note = ""
@@ -2669,7 +2705,11 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
                    + proxy_note
                    + ("\n📚 Recipe saved. The next sign up on this site will be faster." if result.recipe_saved else "")
                    + ("\n<i>A saved recipe was used.</i>" if result.used_recipe else ""))
-        kb = M([[B("🚀 New Sign Up", callback_data="su:new")], [B("◀️ Main Menu", callback_data="menu")]])
+        kb = (
+            M([[B("🚀 New Sign Up (My Browser)", callback_data="pb:su:new")], [B("🖥️ My Browser", callback_data="pb:menu"), B("◀️ Main Menu", callback_data="menu")]])
+            if use_pb
+            else M([[B("🚀 New Sign Up", callback_data="su:new")], [B("◀️ Main Menu", callback_data="menu")]])
+        )
         if result.screenshot:
             await bot.send_photo(chat_id, result.screenshot, caption=caption[:1000],
                                  parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -2677,7 +2717,9 @@ async def run_job(app: Application, job: dict, su: dict, *, run_index: int = 1, 
             await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, reply_markup=kb)
         return "ok" if result.ok else "fail"
     except asyncio.CancelledError:
-        await bot.send_message(chat_id, "⛔ Sign up cancelled. The browser has been closed.", reply_markup=kb_main(chat_id))
+        c_msg = "⛔ Sign up cancelled. My Browser remains open." if use_pb else "⛔ Sign up cancelled. The browser has been closed."
+        c_kb = M([[B("🖥️ My Browser", callback_data="pb:menu"), B("◀️ Main Menu", callback_data="menu")]]) if use_pb else kb_main(chat_id)
+        await bot.send_message(chat_id, c_msg, reply_markup=c_kb)
         raise
     except Exception as e:  # noqa: BLE001
         log.exception("job failed")
@@ -2719,20 +2761,33 @@ async def show_pb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edit:
     prof_ok = pb.PB_PROFILE_DIR.exists() and any(pb.PB_PROFILE_DIR.iterdir())
     recs_cnt = len(pb.pb_list_recipes())
 
+    s_main = store.load()
+    auto_d = bool(s_main.get("auto_saved_details"))
+    vm = verify_method_active()
+    vm_label = "🪪 ID Photo" if vm == "id_photo" else "💳 Virtual Card"
+    em_unused = store.email_stats().get("unused", 0)
+    su_recs_cnt = len(store.list_recipes())
+
     lines = [
         "🖥️ <b>My Browser (Persistent Personal Browser)</b>",
-        "<i>Stays logged into multiple Gmail accounts &amp; runs custom commands/recipes with zero auto-cancel.</i>",
+        "<i>Stays logged into multiple Gmail accounts &amp; runs Sign Ups or custom commands/recipes with Live View.</i>",
         "",
         f"💾 Mode: <b>{'🔌 Real Chrome (' + esc(pb.pb_get('cdp_url')) + ')' if (pb.pb_get('cdp_url') or '').strip() else ('Persistent Profile (Saved)' if prof_ok else 'Persistent Profile (Fresh)')}</b>",
         f"🔑 API Key: <b>{key_txt}</b>",
         f"🤖 Models: <b>{esc(main_txt)}</b>" + (f" | 🛟 {esc(back_txt)}" if eff_back else ""),
-        f"📚 Recipes: <b>{recs_cnt}</b> | 🧠 Brain: <b>{len(pb.pb_brain_load())} lessons</b> | ⭐ Active: {act_txt}",
+        f"⚡ Auto Saved: <b>{'On' if auto_d else 'Off'}</b> | 🛡 Verify: <b>{vm_label}</b> | 📧 Emails: <b>{em_unused} ready</b>",
+        f"📚 Signup Recipes: <b>{su_recs_cnt}</b> | Browser Recipes: <b>{recs_cnt}</b> | 🧠 Brain: <b>{len(pb.pb_brain_load())}</b> | ⭐ {act_txt}",
     ]
     rows = [
+        [B("🚀 New Sign Up (My Browser)", callback_data="pb:su:new")],
+        [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="pb:auto_details:toggle"),
+         B(f"🛡 Verify: {vm_label}", callback_data="verify:menu")],
+        [B("📧 Backup Emails", callback_data="email:menu"), B("📬 Auto Gmail OTP", callback_data="gmailotp:menu")],
+        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📚 Signup Recipes", callback_data="rec:menu")],
         [B("➕ Add Gmail Account", callback_data="pb:add_gmail"), B("🍪 Import Cookies", callback_data="pb:cookies")],
         [B("💬 Run Command / Recipe", callback_data="pb:run")],
         [B("📺 Live View", callback_data="pb:live"), B("📸 Screenshot", callback_data="pb:shot")],
-        [B("📚 My Browser Recipes", callback_data="pb:rec:menu"), B("🧠 AI Brain", callback_data="pb:brain")],
+        [B("📚 Browser Recipes", callback_data="pb:rec:menu"), B("🧠 AI Brain", callback_data="pb:brain")],
         [B("🔑 Browser API Key", callback_data="pb:key:menu"), B("🤖 Browser Models", callback_data="pb:model:menu")],
         [B("🔌 Real Chrome (PC)", callback_data="pb:cdp"), B("🗑 Reset Profile", callback_data="pb:reset_ask")],
         [B("◀️ Main Menu", callback_data="menu")],
@@ -3867,18 +3922,25 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_guide_menu(update, context)
 
     elif data == "su:new":
-        await start_signup_flow(update, context)
+        await start_signup_flow(update, context, use_pb=False)
+    elif data == "pb:su:new":
+        await start_signup_flow(update, context, use_pb=True)
+    elif data == "pb:auto_details:toggle":
+        store.set("auto_saved_details", not store.get("auto_saved_details"))
+        await show_pb_menu(update, context, edit=True)
     elif data.startswith("su:loop:"):
         cnt = int(data.rsplit(":", 1)[-1])
         pending_url = ud.pop("su_pending_url", None)
+        pending_pb = bool(ud.pop("su_pending_use_pb", False))
         ud["await"] = None
-        await start_signup_flow(update, context, url=pending_url, loop_count=cnt)
+        await start_signup_flow(update, context, url=pending_url, loop_count=cnt, use_pb=pending_pb)
     elif data == "su:loop_enable_emails":
         store.set("use_backup_emails", True)
         pending_url = ud.pop("su_pending_url", None)
+        pending_pb = bool(ud.pop("su_pending_use_pb", False))
         cnt = int(ud.pop("su_pending_loop", 1) or 1)
         ud["await"] = None
-        await start_signup_flow(update, context, url=pending_url, loop_count=cnt)
+        await start_signup_flow(update, context, url=pending_url, loop_count=cnt, use_pb=pending_pb)
     elif data in ("su:profile_last", "su:profile_skip"):
         if "su" not in ud:
             await reply(update, "This sign up has expired. Please start again.", kb_main(_uid_of(update)))
@@ -3950,6 +4012,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await launch_job(update, context)
     elif data == "su:cancel":
         ud.pop("su", None)
+        ud.pop("su_pending_use_pb", None)
         ud["await"] = None
         await reply(update, "Cancelled.", kb_main(_uid_of(update)))
     elif data == "job:cancel":
@@ -4232,8 +4295,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         kind="prompt")
             return
         pending_url = ud.pop("su_pending_url", None)
+        pending_pb = bool(ud.pop("su_pending_use_pb", False))
         ud["await"] = None
-        await start_signup_flow(update, context, url=pending_url, loop_count=int(raw_n))
+        await start_signup_flow(update, context, url=pending_url, loop_count=int(raw_n), use_pb=pending_pb)
     elif waiting == "su_url":
         url = normalize_url(text)
         if not url:
